@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS mailbox_settings (
     port INTEGER NOT NULL DEFAULT 993,
     security TEXT NOT NULL DEFAULT 'ssl',
     username TEXT NOT NULL DEFAULT '',
+    -- stored-in-mailbox-secret means the code is in mailbox-secret beside the database.
     secret TEXT NOT NULL DEFAULT '',
     folder TEXT NOT NULL DEFAULT 'INBOX',
     updated_at TEXT NOT NULL

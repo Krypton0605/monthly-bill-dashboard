@@ -258,6 +258,62 @@ def _tiny_wechat(rows):
     workbook.save(buffer)
     return buffer.getvalue()
 
+def test_mailbox_secret_leaves_sqlite_and_plaintext_imap_is_rejected(client, tmp_path):
+    import sqlite3
+    import stat
+
+    rejected = client.post(
+        "/api/mailbox",
+        json={
+            "host": "imap.example.com",
+            "port": 993,
+            "security": "none",
+            "username": "demo@example.com",
+            "secret": "should-not-save",
+            "folder": "INBOX",
+        },
+    )
+    assert rejected.status_code == 400
+    assert "SSL" in rejected.json()["detail"]
+    assert "不加密" not in client.get("/settings").text
+
+    saved = client.post(
+        "/api/mailbox",
+        json={
+            "host": "imap.example.com",
+            "port": 993,
+            "security": "ssl",
+            "username": "demo@example.com",
+            "secret": "app-pass",
+            "folder": "INBOX",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["has_secret"] is True
+    assert "secret" not in saved.json()
+    db = tmp_path / "ledger.sqlite"
+    conn = sqlite3.connect(db)
+    stored = conn.execute("SELECT secret FROM mailbox_settings WHERE id = 1").fetchone()[0]
+    conn.close()
+    assert stored == "stored-in-mailbox-secret"
+    assert "app-pass" not in stored
+    secret_path = tmp_path / "mailbox-secret"
+    assert secret_path.read_text(encoding="utf-8") == "app-pass"
+    assert stat.S_IMODE(secret_path.stat().st_mode) == 0o600
+
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE mailbox_settings SET secret = ? WHERE id = 1", ("legacy-code",))
+    conn.commit()
+    conn.close()
+    secret_path.unlink()
+    loaded = client.get("/api/mailbox")
+    assert loaded.json()["has_secret"] is True
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT secret FROM mailbox_settings WHERE id = 1").fetchone()[0] == "stored-in-mailbox-secret"
+    conn.close()
+    assert secret_path.read_text(encoding="utf-8") == "legacy-code"
+
+
 def test_partial_refund_cannot_exceed_the_refund_itself(client):
     book = _tiny_wechat(
         [

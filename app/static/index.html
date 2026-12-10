@@ -103,7 +103,7 @@
         <p id="import-result" class="banner" hidden></p>
         <p class="fine">同一交易单号再次导入会跳过，不会覆盖已经记下的分类。微信和支付宝如果时间接近、金额相同，只会标出来，不会自动删掉其中一笔。</p>
         <h3 class="section-title">邮箱里的附件</h3>
-        <p class="fine">只读扫描。授权码存在本机数据库，不会拿去请求别的服务。设置在 <a href="/settings">邮箱设置</a>。</p>
+        <p class="fine">只读扫描。授权码写在数据库旁边的本机文件里，不放进账单表，也不会拿去请求别的服务。连接只用 SSL 或 STARTTLS。设置在 <a href="/settings">邮箱设置</a>。</p>
         <div id="mail-list"></div>
       </section>
     </main>
@@ -111,7 +111,7 @@
     <main id="settings-view" hidden>
       <section class="panel import-panel">
         <h2>邮箱设置</h2>
-        <p class="lead">只用来列出微信、支付宝发来的账单附件。不会登录 App，也不会替你申请导出。</p>
+        <p class="lead">只用来列出微信、支付宝发来的账单附件。不会登录 App，也不会替你申请导出。连接必须是 SSL 或 STARTTLS。授权码写在本机数据库旁边的文件里，不进账单表；能打开那个文件的人仍能看到它，这不是系统钥匙串。</p>
         <form id="mail-form">
           <label class="password-field">服务器
             <input id="mail-host" name="host" autocomplete="off" placeholder="imap.example.com">
@@ -123,7 +123,6 @@
             <select id="mail-security" name="security">
               <option value="ssl">SSL</option>
               <option value="starttls">STARTTLS</option>
-              <option value="none">不加密</option>
             </select>
           </label>
           <label class="password-field">账号
