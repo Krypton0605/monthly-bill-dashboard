@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import threading
@@ -9,9 +10,10 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.types import Scope
 
@@ -40,6 +42,23 @@ class NoStoreStaticFiles(StaticFiles):
         return response
 
 
+def is_loopback_host(host: str | None) -> bool:
+    text = (host or "").strip().lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin_is_local(origin: str) -> bool:
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    return is_loopback_host(parsed.hostname)
+
+
 def create_app(
     db_path: Path | None = None,
     on_shutdown: Callable[[], None] | None = None,
@@ -50,6 +69,14 @@ def create_app(
     app.state.db_path = path
     app.state.on_shutdown = on_shutdown
     app.state.shutdown_triggered = False
+
+    @app.middleware("http")
+    async def reject_cross_origin_writes(request: Request, call_next):
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = request.headers.get("origin")
+            if origin and not _origin_is_local(origin):
+                return JSONResponse(status_code=403, content={"detail": "只接受本机页面发起的修改。"})
+        return await call_next(request)
 
     @app.get("/api/health")
     def health():
