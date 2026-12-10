@@ -256,6 +256,16 @@ def _tiny_wechat(rows):
     workbook.save(buffer)
     return buffer.getvalue()
 
+def test_readme_mailbox_is_optional_read_only_scanning():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "也不读取邮箱" not in readme
+    intro, _, rest = readme.partition("这一版可以")
+    assert "只读" in intro and "邮箱" in intro
+    assert "只读扫描邮箱" in rest
+    assert "邮箱是可选的" in rest
+    assert "没有邮箱也可以一直用手动上传" in rest
+
+
 def test_importing_the_app_does_not_create_a_database(tmp_path):
     import os
     import subprocess
