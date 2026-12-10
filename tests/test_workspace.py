@@ -683,7 +683,24 @@ def test_desktop_app_bundle_and_quit_button_present():
     assert icon.is_file() and icon.read_bytes()[:4] == b"icns"
     with plist_path.open("rb") as fh:
         info = plistlib.load(fh)
-    assert info["WorkbenchProjectRoot"] == str(ROOT)
+    assert "WorkbenchProjectRoot" not in info
+    joined = " ".join(value for value in info.values() if isinstance(value, str))
+    assert "/Users/" not in joined
+    assert "/home/" not in joined
+
+    swift = (ROOT / "scripts" / "macos_launcher.swift").read_text(encoding="utf-8")
+    resolver = swift.split("func resolveProjectRoot", 1)[1].split("func startBackend", 1)[0]
+    assert "bundleURL.deletingLastPathComponent()" in resolver
+    assert "WorkbenchProjectRoot" not in resolver
+    assert "fileURLWithPath" not in resolver
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_mac_app", ROOT / "scripts" / "build_mac_app.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.launcher_project_root(bundle) == ROOT.resolve()
+    assert "WorkbenchProjectRoot" not in (ROOT / "scripts" / "build_mac_app.py").read_text(encoding="utf-8")
 
 
 def test_merchant_normalization_in_category_and_income_review(client):
