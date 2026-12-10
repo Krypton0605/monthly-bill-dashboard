@@ -161,6 +161,8 @@ def confirm_partial(conn: sqlite3.Connection, link_id: int, offset_cents: int) -
         raise ReviewError("这笔退款已经处理过了。")
     if offset_cents <= 0:
         raise ReviewError("部分退款金额要大于 0。")
+    if offset_cents > int(refund["amount_cents"]):
+        raise ReviewError("部分退款不能超过这笔退回的金额。")
     existing = int(original["refund_offset_cents"] or 0)
     remaining = _remaining_cents(original)
     if remaining <= 0:
