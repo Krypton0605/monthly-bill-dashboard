@@ -218,20 +218,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func resolveProjectRoot() -> URL? {
-        var candidates: [URL] = []
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "WorkbenchProjectRoot") as? String,
-           !configured.isEmpty {
-            candidates.append(URL(fileURLWithPath: configured, isDirectory: true))
-        }
-        candidates.append(Bundle.main.bundleURL.deletingLastPathComponent())
-
+        // The .app sits in the repo root. Look there, not at an absolute path
+        // recorded on whoever's machine last built the bundle.
+        let besideApp = Bundle.main.bundleURL.deletingLastPathComponent()
         let fm = FileManager.default
-        for root in candidates {
-            let python = root.appendingPathComponent(".venv/bin/python")
-            let appEntry = root.appendingPathComponent("app/__main__.py")
-            if fm.isExecutableFile(atPath: python.path) && fm.fileExists(atPath: appEntry.path) {
-                return root
-            }
+        let python = besideApp.appendingPathComponent(".venv/bin/python")
+        let appEntry = besideApp.appendingPathComponent("app/__main__.py")
+        if fm.isExecutableFile(atPath: python.path) && fm.fileExists(atPath: appEntry.path) {
+            return besideApp
         }
         return nil
     }
