@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import threading
@@ -9,9 +10,10 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.types import Scope
 
@@ -20,7 +22,15 @@ from app.exporting import export_excel, export_markdown
 from app.importing import import_bytes
 from app.mailbox import get_settings, list_pending, mark_imported, pending_file, save_settings, scan_mailbox
 from app.parsing import ParseError
-from app.refunds import ReviewError, confirm_full, confirm_partial, dismiss_unmatched, reject_link
+from app.refunds import (
+    ReviewError,
+    confirm_full,
+    confirm_inline,
+    confirm_partial,
+    dismiss_inline,
+    dismiss_unmatched,
+    reject_link,
+)
 from app.reporting import MONTH_QUEUES, build_category_orders, build_day, build_review, build_summary
 from app.reviews import confirm_category, confirm_income
 
@@ -40,6 +50,23 @@ class NoStoreStaticFiles(StaticFiles):
         return response
 
 
+def is_loopback_host(host: str | None) -> bool:
+    text = (host or "").strip().lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin_is_local(origin: str) -> bool:
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    return is_loopback_host(parsed.hostname)
+
+
 def create_app(
     db_path: Path | None = None,
     on_shutdown: Callable[[], None] | None = None,
@@ -50,6 +77,14 @@ def create_app(
     app.state.db_path = path
     app.state.on_shutdown = on_shutdown
     app.state.shutdown_triggered = False
+
+    @app.middleware("http")
+    async def reject_cross_origin_writes(request: Request, call_next):
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = request.headers.get("origin")
+            if origin and not _origin_is_local(origin):
+                return JSONResponse(status_code=403, content={"detail": "只接受本机页面发起的修改。"})
+        return await call_next(request)
 
     @app.get("/api/health")
     def health():
@@ -105,14 +140,19 @@ def create_app(
     @app.post("/api/review/refund")
     def review_refund(payload: dict = Body(...)):
         action = payload.get("action")
-        if action == "dismiss_unmatched":
+        if action in {"dismiss_unmatched", "confirm_inline", "dismiss_inline"}:
             try:
                 tx_id = int(payload.get("tx_id"))
             except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail="缺少要移出退款审核的流水。") from exc
+                raise HTTPException(status_code=400, detail="缺少要处理的流水。") from exc
             try:
                 with session(path) as conn:
-                    dismiss_unmatched(conn, tx_id)
+                    if action == "dismiss_unmatched":
+                        dismiss_unmatched(conn, tx_id)
+                    elif action == "confirm_inline":
+                        confirm_inline(conn, tx_id)
+                    else:
+                        dismiss_inline(conn, tx_id)
             except ReviewError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
             return {"ok": True}

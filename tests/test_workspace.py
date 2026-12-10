@@ -506,6 +506,75 @@ def test_subcategory_migration_clears_traffic_and_keeps_rows(tmp_path):
     conn.close()
 
 
+def test_confirmed_water_and_yuebao_survive_reinit(tmp_path):
+    """A confirmed 住房 or 内部转账/待定 must still be there after init_db runs again."""
+    import sqlite3
+
+    from app.db import init_db
+
+    db = tmp_path / "kept.sqlite"
+    init_db(db)
+    conn = sqlite3.connect(db)
+    now = "2026-12-01T00:00:00Z"
+    conn.execute(
+        """
+        INSERT INTO import_batches (
+            platform, layout, filename, file_sha256, imported_at,
+            parsed_count, inserted_count, duplicate_count
+        ) VALUES ('alipay', 'alipay_app', 'kept.csv', 'kept', ?, 3, 3, 0)
+        """,
+        (now,),
+    )
+    batch_id = conn.execute("SELECT id FROM import_batches").fetchone()[0]
+    conn.execute(
+        """
+        INSERT INTO transactions (
+            platform, transacted_at, merchant, description, amount_cents, direction,
+            suggested_category, suggested_subcategory, confirmed_category, confirmed_subcategory,
+            import_batch_id, dedup_fingerprint, created_at, updated_at
+        ) VALUES (
+            'wechat', '2026-11-03 10:00:00', '自来水公司', '十一月水费', 3000, 'out',
+            '住', '住房', '住', '住房', ?, 'fp-keep-water', ?, ?
+        )
+        """,
+        (batch_id, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO transactions (
+            platform, transacted_at, merchant, description, amount_cents, direction,
+            suggested_income_bucket, confirmed_income_bucket, import_batch_id,
+            dedup_fingerprint, created_at, updated_at
+        ) VALUES
+            ('alipay', '2026-11-04 08:00:00', '余额宝', '收益发放', 123, 'in', '内部转账/还款', '内部转账/还款', ?, 'fp-keep-transfer', ?, ?),
+            ('alipay', '2026-11-05 08:00:00', '余额宝', '收益发放', 45, 'in', '待定', '待定', ?, 'fp-keep-pending', ?, ?)
+        """,
+        (batch_id, now, now, batch_id, now, now),
+    )
+    conn.commit()
+    conn.close()
+
+    init_db(db)
+    init_db(db)
+
+    conn = sqlite3.connect(db)
+    water = conn.execute(
+        "SELECT confirmed_category, confirmed_subcategory FROM transactions WHERE dedup_fingerprint='fp-keep-water'"
+    ).fetchone()
+    transfer = conn.execute(
+        "SELECT confirmed_income_bucket FROM transactions WHERE dedup_fingerprint='fp-keep-transfer'"
+    ).fetchone()[0]
+    pending = conn.execute(
+        "SELECT confirmed_income_bucket FROM transactions WHERE dedup_fingerprint='fp-keep-pending'"
+    ).fetchone()[0]
+    version = conn.execute("SELECT version FROM schema_meta WHERE id = 1").fetchone()[0]
+    conn.close()
+    assert water == ("住", "住房")
+    assert transfer == "内部转账/还款"
+    assert pending == "待定"
+    assert version >= 2
+
+
 def test_transit_card_and_gaode_taxi_merchant_rules(client):
     from openpyxl import Workbook
 
@@ -666,7 +735,7 @@ def test_desktop_app_bundle_and_quit_button_present():
     assert 'id="quit-btn"' in html
     assert 'id="closed-view"' in html
     assert "styles.css?v=13" in html
-    assert "app.js?v=13" in html
+    assert "app.js?v=14" in html
 
     bundle = ROOT / "月末账单工作台.app"
     executable = bundle / "Contents" / "MacOS" / "WorkbenchLauncher"
@@ -677,7 +746,24 @@ def test_desktop_app_bundle_and_quit_button_present():
     assert icon.is_file() and icon.read_bytes()[:4] == b"icns"
     with plist_path.open("rb") as fh:
         info = plistlib.load(fh)
-    assert info["WorkbenchProjectRoot"] == str(ROOT)
+    assert "WorkbenchProjectRoot" not in info
+    joined = " ".join(value for value in info.values() if isinstance(value, str))
+    assert "/Users/" not in joined
+    assert "/home/" not in joined
+
+    swift = (ROOT / "scripts" / "macos_launcher.swift").read_text(encoding="utf-8")
+    resolver = swift.split("func resolveProjectRoot", 1)[1].split("func startBackend", 1)[0]
+    assert "bundleURL.deletingLastPathComponent()" in resolver
+    assert "WorkbenchProjectRoot" not in resolver
+    assert "fileURLWithPath" not in resolver
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_mac_app", ROOT / "scripts" / "build_mac_app.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.launcher_project_root(bundle) == ROOT.resolve()
+    assert "WorkbenchProjectRoot" not in (ROOT / "scripts" / "build_mac_app.py").read_text(encoding="utf-8")
 
 
 def test_merchant_normalization_in_category_and_income_review(client):
