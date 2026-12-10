@@ -638,6 +638,30 @@ function refundCard(item) {
     dismiss.addEventListener("click", () => postReview("/api/review/refund", { action: "dismiss_unmatched", tx_id: item.refund.id }, actions));
     actions.append(dismiss);
     card.append(actions);
+  } else if (item.kind === "inline" && item.original) {
+    const stated = item.inline_refund_cents || 0;
+    const note = document.createElement("p");
+    note.className = "fine";
+    note.textContent = `账单「成功退款」${yuan(stated)} 元。不确认就不会从支出里扣。`;
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const accept = document.createElement("button");
+    accept.type = "button";
+    accept.textContent = "确认扣掉这笔退款";
+    accept.addEventListener("click", () => postReview("/api/review/refund", {
+      action: "confirm_inline",
+      tx_id: item.original.id,
+    }, actions));
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "quiet";
+    dismiss.textContent = "不扣，按原支出算";
+    dismiss.addEventListener("click", () => postReview("/api/review/refund", {
+      action: "dismiss_inline",
+      tx_id: item.original.id,
+    }, actions));
+    actions.append(accept, dismiss);
+    card.append(note, actions);
   }
   return card;
 }
@@ -957,7 +981,7 @@ async function loadMailSettings() {
   const data = await response.json();
   $("mail-host").value = data.host || "";
   $("mail-port").value = data.port || 993;
-  $("mail-security").value = data.security || "ssl";
+  $("mail-security").value = data.security === "starttls" ? "starttls" : "ssl";
   $("mail-username").value = data.username || "";
   $("mail-folder").value = data.folder || "INBOX";
 }

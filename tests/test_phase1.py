@@ -73,6 +73,56 @@ def test_refund_order_pair_and_suspected_window(client):
     assert november_after["spending_cents"] == 1600 + 1500
 
 
+def test_classic_inline_refund_stays_in_spend_until_confirmed(client):
+    classic = FIXTURES / "alipay_classic_2026-11_demo.csv"
+    uploaded = client.post(
+        "/api/import",
+        files={"file": (classic.name, classic.read_bytes())},
+        data={"password": ""},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    before = client.get("/api/summary?month=2026-11").json()
+    assert before["spending_cents"] == 2850
+    cases = client.get("/api/review?month=2026-11&queue=refund").json()["items"]
+    inline = [item for item in cases if item["kind"] == "inline"]
+    assert len(inline) == 1
+    assert inline[0]["inline_refund_cents"] == 250
+    assert inline[0]["original"]["merchant"] == "青石药店（演示）"
+    assert inline[0]["original"]["amount_cents"] == 1250
+    page = (ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "confirm_inline" in page
+    confirmed = client.post(
+        "/api/review/refund",
+        json={"action": "confirm_inline", "tx_id": inline[0]["original"]["id"]},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    after = client.get("/api/summary?month=2026-11").json()
+    assert after["spending_cents"] == 2600
+    assert client.get("/api/review?month=2026-11&queue=refund").json()["items"] == []
+
+    dismiss_csv = (
+        "交易号,付款时间,交易对方,商品名称,金额(元),收/支,交易状态,成功退款(元)\n"
+        "D202611040001,2026-11-04 10:00:01,演示店,退款演示,8.00,支出,交易成功,3.00\n"
+    )
+    second = client.post(
+        "/api/import",
+        files={"file": ("inline-dismiss.csv", dismiss_csv.encode("utf-8"))},
+        data={"password": ""},
+    )
+    assert second.status_code == 200, second.text
+    with_extra = client.get("/api/summary?month=2026-11").json()["spending_cents"]
+    assert with_extra == 2600 + 800
+    pending = client.get("/api/review?month=2026-11&queue=refund").json()["items"]
+    extra = next(item for item in pending if item["kind"] == "inline")
+    dismissed = client.post(
+        "/api/review/refund",
+        json={"action": "dismiss_inline", "tx_id": extra["original"]["id"]},
+    )
+    assert dismissed.status_code == 200, dismissed.text
+    assert client.get("/api/summary?month=2026-11").json()["spending_cents"] == with_extra
+    assert client.get("/api/review?month=2026-11&queue=refund").json()["items"] == []
+
+
 def test_category_rule_and_side_income(client):
     _upload(client, FIXTURES / "wechat_2026-12_demo.xlsx")
     review = client.get("/api/review?month=2026-12&queue=category").json()
@@ -228,6 +278,111 @@ def test_server_stays_on_loopback_and_rejects_foreign_writes(client):
     untouched = client.post("/api/shutdown")
     assert untouched.status_code == 400
     assert client.get("/api/health", headers={"Origin": "https://evil.example"}).status_code == 200
+
+
+def test_mailbox_secret_leaves_sqlite_and_plaintext_imap_is_rejected(client, tmp_path):
+    import sqlite3
+    import stat
+
+    rejected = client.post(
+        "/api/mailbox",
+        json={
+            "host": "imap.example.com",
+            "port": 993,
+            "security": "none",
+            "username": "demo@example.com",
+            "secret": "should-not-save",
+            "folder": "INBOX",
+        },
+    )
+    assert rejected.status_code == 400
+    assert "SSL" in rejected.json()["detail"]
+    assert "不加密" not in client.get("/settings").text
+
+    saved = client.post(
+        "/api/mailbox",
+        json={
+            "host": "imap.example.com",
+            "port": 993,
+            "security": "ssl",
+            "username": "demo@example.com",
+            "secret": "app-pass",
+            "folder": "INBOX",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["has_secret"] is True
+    assert "secret" not in saved.json()
+    db = tmp_path / "ledger.sqlite"
+    conn = sqlite3.connect(db)
+    stored = conn.execute("SELECT secret FROM mailbox_settings WHERE id = 1").fetchone()[0]
+    conn.close()
+    assert stored == "stored-in-mailbox-secret"
+    assert "app-pass" not in stored
+    secret_path = tmp_path / "mailbox-secret"
+    assert secret_path.read_text(encoding="utf-8") == "app-pass"
+    assert stat.S_IMODE(secret_path.stat().st_mode) == 0o600
+
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE mailbox_settings SET secret = ? WHERE id = 1", ("legacy-code",))
+    conn.commit()
+    conn.close()
+    secret_path.unlink()
+    loaded = client.get("/api/mailbox")
+    assert loaded.json()["has_secret"] is True
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT secret FROM mailbox_settings WHERE id = 1").fetchone()[0] == "stored-in-mailbox-secret"
+    conn.close()
+    assert secret_path.read_text(encoding="utf-8") == "legacy-code"
+
+
+def test_partial_refund_cannot_exceed_the_refund_itself(client):
+    book = _tiny_wechat(
+        [
+            ("2026-11-08 09:00:00", "商户消费", "演示药店", "感冒药", "支出", "100.00", "CAP-ORIGIN", "CAP-ORDER"),
+            ("2026-11-09 09:00:00", "退款", "演示药店", "退款", "收入", "30.00", "CAP-REFUND", "CAP-ORDER"),
+        ]
+    )
+    assert client.post("/api/import", files={"file": ("cap.xlsx", book)}, data={"password": ""}).status_code == 200
+    cases = client.get("/api/review?month=2026-11&queue=refund").json()["items"]
+    pair = next(item for item in cases if item["kind"] == "pair" and item["refund"]["amount_cents"] == 3000)
+    too_much = client.post(
+        "/api/review/refund",
+        json={"link_id": pair["id"], "action": "partial", "amount": "90.00"},
+    )
+    assert too_much.status_code == 400
+    assert "退回" in too_much.json()["detail"]
+    assert client.get("/api/summary?month=2026-11").json()["spending_cents"] == 10000
+    accepted = client.post(
+        "/api/review/refund",
+        json={"link_id": pair["id"], "action": "partial", "amount": "30.00"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert client.get("/api/summary?month=2026-11").json()["spending_cents"] == 7000
+
+
+def test_same_named_attachments_in_one_second_stay_separate(tmp_path, monkeypatch):
+    from app.db import init_db, session
+    from app import mailbox
+
+    db = tmp_path / "mail.sqlite"
+    init_db(db)
+    monkeypatch.setattr(mailbox, "utc_now", lambda: "2026-12-10T17:16:23Z")
+    with session(db) as conn:
+        assert mailbox._remember(
+            conn, db, "<one@example.com>", "1", "支付宝账单", "service@alipay.com", "", "bill.csv", b"first-file"
+        )
+        assert mailbox._remember(
+            conn, db, "<two@example.com>", "2", "支付宝账单", "service@alipay.com", "", "bill.csv", b"second-file"
+        )
+        rows = conn.execute("SELECT id, filename, stored_path FROM mail_imports ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert rows[0]["stored_path"] != rows[1]["stored_path"]
+        assert rows[0]["filename"] == rows[1]["filename"] == "bill.csv"
+        name_a, data_a = mailbox.pending_file(conn, db, int(rows[0]["id"]))
+        name_b, data_b = mailbox.pending_file(conn, db, int(rows[1]["id"]))
+    assert (name_a, data_a) == ("bill.csv", b"first-file")
+    assert (name_b, data_b) == ("bill.csv", b"second-file")
 
 
 def test_living_allowance_leaves_queue_and_is_not_side_income(client):

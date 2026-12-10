@@ -2,6 +2,8 @@
 -- Later steps (refund confirmation, review, IMAP) should extend these tables,
 -- not replace them. 未分类 is the absence of a category, not a stored value.
 
+-- version stays 1 in this file. app.db advances it after one-time data fixes.
+-- ON CONFLICT DO NOTHING keeps a database that has already moved past 1.
 CREATE TABLE IF NOT EXISTS schema_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     version INTEGER NOT NULL
@@ -156,6 +158,7 @@ CREATE TABLE IF NOT EXISTS mailbox_settings (
     port INTEGER NOT NULL DEFAULT 993,
     security TEXT NOT NULL DEFAULT 'ssl',
     username TEXT NOT NULL DEFAULT '',
+    -- stored-in-mailbox-secret means the code is in mailbox-secret beside the database.
     secret TEXT NOT NULL DEFAULT '',
     folder TEXT NOT NULL DEFAULT 'INBOX',
     updated_at TEXT NOT NULL

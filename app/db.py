@@ -42,6 +42,9 @@ _MERCHANT_CATEGORY_BACKFILL = (
     ("高德打车", "merchant_contains", "行", "打车"),
     ("中国移动", "merchant_contains", "其他", "话费"),
 )
+# 2：余额宝收入、住/水费 这两次数据订正只在旧约束升级时跑一遍。
+# 已经是当前表结构的库直接记到这个版本，重启不再改写用户确认过的结果。
+DATA_MIGRATION_VERSION = 2
 
 
 def utc_now() -> str:
@@ -65,9 +68,12 @@ def init_db(path: Path) -> None:
     with session(path) as conn:
         conn.executescript(schema)
         _migrate(conn)
+        if _schema_version(conn) < DATA_MIGRATION_VERSION:
+            # 旧库的数据订正在 _migrate_existing_constraints 里、且只在约束真的变了时做。
+            # 这里只把版本抬上去，避免下一次启动再改确认结果。
+            _set_schema_version(conn, DATA_MIGRATION_VERSION)
         _refresh_builtin_rules(conn)
         _seed_rules(conn)
-        _backfill_yuebao_income(conn)
         _backfill_merchant_categories(conn)
         _backfill_category_suggestions(conn)
 
@@ -90,11 +96,17 @@ def _migrate_existing_constraints(path: Path) -> None:
         conn.execute("BEGIN")
         try:
             _cleanup_obsolete_taxonomy(conn)
-            _widen_income_on(conn)
-            _widen_subcategories_on(conn)
-            _relax_subcategory_checks_on(conn)
+            income_widened = _widen_income_on(conn)
+            subcategory_changed = _widen_subcategories_on(conn)
+            subcategory_changed = _relax_subcategory_checks_on(conn) or subcategory_changed
             _widen_rule_match_types_on(conn)
-            _remap_clear_water_fee(conn)
+            # 只在这次真的从旧 CHECK 升上来时订正历史数据。当前库每次启动都再跑一遍，
+            # 会把用户后来改回的「住房」或「内部转账/还款」盖掉。
+            if _schema_version(conn) < DATA_MIGRATION_VERSION:
+                if subcategory_changed:
+                    _remap_clear_water_fee(conn)
+                if income_widened:
+                    _backfill_yuebao_income(conn)
             violations = list(conn.execute("PRAGMA foreign_key_check"))
             if violations:
                 raise RuntimeError(f"迁移后外键检查失败：{violations!r}")
@@ -159,8 +171,28 @@ def _cleanup_obsolete_taxonomy(conn: sqlite3.Connection) -> None:
         )
 
 
+def _schema_version(conn: sqlite3.Connection) -> int:
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "schema_meta" not in tables:
+        return 0
+    row = conn.execute("SELECT version FROM schema_meta WHERE id = 1").fetchone()
+    if row is None:
+        return 0
+    return int(row[0])
+
+
+def _set_schema_version(conn: sqlite3.Connection, version: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO schema_meta (id, version) VALUES (1, ?)
+        ON CONFLICT(id) DO UPDATE SET version = excluded.version
+        """,
+        (version,),
+    )
+
+
 def _remap_clear_water_fee(conn: sqlite3.Connection) -> None:
-    """Only 住/住房 that clearly say 水费 become 住/水费. 房租等不动。"""
+    """One-time: 住/住房 that clearly say 水费 become 住/水费. 房租等不动。"""
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "transactions" not in tables:
         return
@@ -202,7 +234,7 @@ def _remap_clear_water_fee(conn: sqlite3.Connection) -> None:
     )
 
 
-def _widen_income_on(conn: sqlite3.Connection) -> None:
+def _widen_income_on(conn: sqlite3.Connection) -> bool:
     tables = {
         row["name"]: row["sql"] or ""
         for row in conn.execute(
@@ -211,12 +243,14 @@ def _widen_income_on(conn: sqlite3.Connection) -> None:
         )
     }
     if not tables:
-        return
+        return False
     pending = [
         name
         for name in _INCOME_TABLES
         if name in tables and _INCOME_TARGET_MARKER not in tables[name]
     ]
+    if not pending:
+        return False
     for name in pending:
         sql = tables[name]
         matched = next((clause for clause in _KNOWN_INCOME_CLAUSES if clause in sql), None)
@@ -228,9 +262,10 @@ def _widen_income_on(conn: sqlite3.Connection) -> None:
             "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
             (name,),
         ).fetchone()[0]
+    return True
 
 
-def _widen_subcategories_on(conn: sqlite3.Connection) -> None:
+def _widen_subcategories_on(conn: sqlite3.Connection) -> bool:
     tables = {
         row["name"]: row["sql"] or ""
         for row in conn.execute(
@@ -239,7 +274,7 @@ def _widen_subcategories_on(conn: sqlite3.Connection) -> None:
         )
     }
     if not tables:
-        return
+        return False
     pending = [
         name
         for name in _SUBCATEGORY_TABLES
@@ -247,15 +282,17 @@ def _widen_subcategories_on(conn: sqlite3.Connection) -> None:
         and _SUBCATEGORY_TARGET_MARKER not in (tables[name] or "")
         and "length(trim(" not in (tables[name] or "")
     ]
+    if not pending:
+        return False
     for name in pending:
         sql = tables[name]
         if _OLD_SUBCATEGORY_IN not in sql:
             raise RuntimeError(f"无法安全扩展 {name} 的衣食住行小类约束，建表语句与预期不符。")
         _rebuild_table(conn, name, sql.replace(_OLD_SUBCATEGORY_IN, _NEW_SUBCATEGORY_IN))
+    return True
 
 
-
-def _relax_subcategory_checks_on(conn: sqlite3.Connection) -> None:
+def _relax_subcategory_checks_on(conn: sqlite3.Connection) -> bool:
     """Allow typed custom 小类. Preset names stay validated in application code."""
     tables = {
         row["name"]: row["sql"] or ""
@@ -272,12 +309,15 @@ def _relax_subcategory_checks_on(conn: sqlite3.Connection) -> None:
         ("confirmed_subcategory IN " + _OLD_SUBCATEGORY_IN[3:], "length(trim(confirmed_subcategory)) > 0"),
         ("subcategory IN " + _OLD_SUBCATEGORY_IN[3:], "length(trim(subcategory)) > 0"),
     )
+    changed = False
     for name, sql in tables.items():
         revised = sql
         for old_clause, new_clause in replacements:
             revised = revised.replace(old_clause, new_clause)
         if revised != sql:
             _rebuild_table(conn, name, revised)
+            changed = True
+    return changed
 
 
 def _widen_rule_match_types_on(conn: sqlite3.Connection) -> None:
@@ -318,7 +358,7 @@ def _rebuild_table(conn: sqlite3.Connection, name: str, create_sql: str) -> None
 
 
 def _backfill_yuebao_income(conn: sqlite3.Connection) -> None:
-    """Auto-confirm 余额宝收益 on existing rows; leave other income untouched."""
+    """One-time: auto-confirm 余额宝收益 that predates the 余额宝收入 bucket."""
     now = utc_now()
     conn.execute(
         """
