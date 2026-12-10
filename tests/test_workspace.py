@@ -401,7 +401,7 @@ def test_taxi_and_water_rules_and_no_bare_water(client):
 def test_subcategory_migration_clears_traffic_and_keeps_rows(tmp_path):
     import sqlite3
 
-    from app.db import SCHEMA_PATH, _NEW_SUBCATEGORY_IN, _OLD_SUBCATEGORY_IN, init_db
+    from app.db import SCHEMA_PATH, _OLD_SUBCATEGORY_IN, init_db
 
     db = tmp_path / "legacy_sub.sqlite"
     schema = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -559,12 +559,6 @@ def test_merchant_rule_backfill_skips_other_confirmations(tmp_path):
         (now,),
     )
     batch_id = conn.execute("SELECT id FROM import_batches").fetchone()[0]
-    rows = [
-        ("fp-m1", "上海公共交通卡股份有限公司\u00a0", None, None, None, None),
-        ("fp-m2", "高德打车", "住", "日用", "住", "日用"),  # unconfirmed? wait we need confirmed other
-        ("fp-m3", "高德打车", "其他", "其他", "其他", "其他"),
-    ]
-    # clearer:
     conn.execute(
         """
         INSERT INTO transactions (

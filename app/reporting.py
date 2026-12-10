@@ -16,19 +16,9 @@ from app.constants import (
     UNCATEGORIZED,
     is_allowed_subcategory,
 )
-from app.refunds import count_cases, list_cases, match_pending, open_case_tx_ids
+from app.refunds import count_cases, list_cases, match_pending, month_bounds, open_case_tx_ids
 
 MONTH_QUEUES = ("refund", "category", "side")
-
-
-def month_bounds(month: str) -> tuple[str, str]:
-    year, mon = (int(part) for part in month.split("-"))
-    start = f"{year:04d}-{mon:02d}-01 00:00:00"
-    if mon == 12:
-        end = f"{year + 1:04d}-01-01 00:00:00"
-    else:
-        end = f"{year:04d}-{mon + 1:02d}-01 00:00:00"
-    return start, end
 
 
 def day_bounds(day: str) -> tuple[str, str]:

@@ -13,7 +13,6 @@ from pathlib import Path
 from app.db import utc_now
 from app.refunds import ReviewError
 
-ROOT = Path(__file__).resolve().parents[1]
 MAIL_DIR_NAME = "mail"
 HINTS = ("微信", "支付宝", "账单", "交易流水", "微信支付", "alipay", "wechat")
 ATTACHMENT_SUFFIXES = {".xlsx", ".xls", ".csv", ".zip"}
