@@ -38,7 +38,7 @@ python -m pip install -r requirements.txt
 python -m app
 ```
 
-浏览器打开 http://127.0.0.1:8765 。服务默认只绑定 `127.0.0.1`。
+浏览器打开 http://127.0.0.1:8765 。服务只绑定本机：`--host` 只能是 `127.0.0.1`、`localhost` 或 `::1`，不能写成 `0.0.0.0`。别的网站发来的修改请求也会被拒绝。
 
 ## Windows
 

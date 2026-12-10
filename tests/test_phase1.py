@@ -258,6 +258,28 @@ def _tiny_wechat(rows):
     workbook.save(buffer)
     return buffer.getvalue()
 
+def test_server_stays_on_loopback_and_rejects_foreign_writes(client):
+    import pytest
+
+    from app.__main__ import parse_server_args
+
+    assert parse_server_args(["--host", "127.0.0.1"]).host == "127.0.0.1"
+    assert parse_server_args(["--host", "localhost"]).host == "localhost"
+    assert parse_server_args([]).host == "127.0.0.1"
+    with pytest.raises(SystemExit):
+        parse_server_args(["--host", "0.0.0.0"])
+    with pytest.raises(SystemExit):
+        parse_server_args(["--host", "192.168.1.20"])
+
+    foreign = client.post("/api/shutdown", headers={"Origin": "https://evil.example"})
+    assert foreign.status_code == 403
+    local = client.post("/api/shutdown", headers={"Origin": "http://127.0.0.1:8765"})
+    assert local.status_code == 400
+    untouched = client.post("/api/shutdown")
+    assert untouched.status_code == 400
+    assert client.get("/api/health", headers={"Origin": "https://evil.example"}).status_code == 200
+
+
 def test_mailbox_secret_leaves_sqlite_and_plaintext_imap_is_rejected(client, tmp_path):
     import sqlite3
     import stat
