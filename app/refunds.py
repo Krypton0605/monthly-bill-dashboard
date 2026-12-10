@@ -13,6 +13,7 @@ METHOD_LABELS = {
     "order_id": "交易单号对上了",
     "merchant_order": "商家订单号对上了",
     "merchant_amount_window": "商户、金额和时间接近，只是疑似",
+    "inline_column": "账单里写了成功退款，确认后才从支出里扣",
 }
 
 
@@ -55,7 +56,7 @@ def match_pending(conn: sqlite3.Connection) -> int:
 
 
 def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
-    start, end = _month_bounds(month)
+    start, end = month_bounds(month)
     cases = []
     links = conn.execute(
         """
@@ -111,6 +112,20 @@ def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
                 "refund": _brief(row),
             }
         )
+    for row in _inline_refund_rows(conn, start, end):
+        stated = int(row["refunded_amount_cents"] or 0)
+        cases.append(
+            {
+                "id": int(row["id"]),
+                "kind": "inline",
+                "status": "pending",
+                "method": "inline_column",
+                "method_label": METHOD_LABELS["inline_column"],
+                "original": _brief(row),
+                "refund": None,
+                "inline_refund_cents": stated,
+            }
+        )
     return cases
 
 
@@ -146,6 +161,8 @@ def confirm_partial(conn: sqlite3.Connection, link_id: int, offset_cents: int) -
         raise ReviewError("这笔退款已经处理过了。")
     if offset_cents <= 0:
         raise ReviewError("部分退款金额要大于 0。")
+    if offset_cents > int(refund["amount_cents"]):
+        raise ReviewError("部分退款不能超过这笔退回的金额。")
     existing = int(original["refund_offset_cents"] or 0)
     remaining = _remaining_cents(original)
     if remaining <= 0:
@@ -157,6 +174,76 @@ def confirm_partial(conn: sqlite3.Connection, link_id: int, offset_cents: int) -
         _apply_offset(conn, link, original, refund, offset_cents, "confirmed")
         return
     _apply_offset(conn, link, original, refund, offset_cents, "partial")
+
+
+def confirm_inline(conn: sqlite3.Connection, tx_id: int) -> None:
+    """Deduct the classic export's 成功退款 column only after the user confirms."""
+    row = _load_inline(conn, tx_id)
+    stated = int(row["refunded_amount_cents"] or 0)
+    remaining = _remaining_cents(row)
+    if remaining <= 0:
+        raise ReviewError("这笔原支出已经全额抵消过了。")
+    offset = min(stated, remaining)
+    status = "confirmed" if offset >= int(row["amount_cents"]) else "partial"
+    now = utc_now()
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_offset_cents = ?,
+            refund_match_status = ?,
+            refund_candidate = 1,
+            refund_match_method = 'inline_column',
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (int(row["refund_offset_cents"] or 0) + offset, status, now, tx_id),
+    )
+
+
+def dismiss_inline(conn: sqlite3.Connection, tx_id: int) -> None:
+    """Leave the full expense in spending. The inline refund is not a deduction."""
+    row = _load_inline(conn, tx_id)
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_candidate = 0,
+            refund_match_status = 'rejected',
+            refund_match_method = 'inline_column',
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (utc_now(), int(row["id"])),
+    )
+
+
+def _load_inline(conn: sqlite3.Connection, tx_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    if row is None or row["direction"] != "out":
+        raise ReviewError("没有找到这笔带退款金额的支出。")
+    if int(row["refunded_amount_cents"] or 0) <= 0:
+        raise ReviewError("这笔账单没有写出成功退款金额。")
+    if row["refund_match_status"] in {"confirmed", "partial", "rejected"} or int(row["refund_offset_cents"] or 0) > 0:
+        raise ReviewError("这笔退款已经处理过了。")
+    return row
+
+
+def _inline_refund_rows(conn: sqlite3.Connection, start: str, end: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT * FROM transactions
+        WHERE direction = 'out'
+          AND ifnull(refunded_amount_cents, 0) > 0
+          AND ifnull(refund_offset_cents, 0) = 0
+          AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
+          AND transacted_at >= ? AND transacted_at < ?
+          AND id NOT IN (
+            SELECT original_tx_id FROM refund_links
+            WHERE status IN ('suspected', 'confirmed', 'partial')
+          )
+        ORDER BY transacted_at, id
+        """,
+        (start, end),
+    ).fetchall()
 
 
 def dismiss_unmatched(conn: sqlite3.Connection, tx_id: int) -> None:
@@ -387,7 +474,7 @@ def _parse_time(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
 
 
-def _month_bounds(month: str) -> tuple[str, str]:
+def month_bounds(month: str) -> tuple[str, str]:
     year, mon = (int(part) for part in month.split("-"))
     start = f"{year:04d}-{mon:02d}-01 00:00:00"
     if mon == 12:
