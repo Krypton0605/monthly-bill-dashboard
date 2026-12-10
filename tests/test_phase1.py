@@ -208,6 +208,30 @@ def _tiny_wechat(rows):
     workbook.save(buffer)
     return buffer.getvalue()
 
+def test_same_named_attachments_in_one_second_stay_separate(tmp_path, monkeypatch):
+    from app.db import init_db, session
+    from app import mailbox
+
+    db = tmp_path / "mail.sqlite"
+    init_db(db)
+    monkeypatch.setattr(mailbox, "utc_now", lambda: "2026-12-10T17:16:23Z")
+    with session(db) as conn:
+        assert mailbox._remember(
+            conn, db, "<one@example.com>", "1", "支付宝账单", "service@alipay.com", "", "bill.csv", b"first-file"
+        )
+        assert mailbox._remember(
+            conn, db, "<two@example.com>", "2", "支付宝账单", "service@alipay.com", "", "bill.csv", b"second-file"
+        )
+        rows = conn.execute("SELECT id, filename, stored_path FROM mail_imports ORDER BY id").fetchall()
+        assert len(rows) == 2
+        assert rows[0]["stored_path"] != rows[1]["stored_path"]
+        assert rows[0]["filename"] == rows[1]["filename"] == "bill.csv"
+        name_a, data_a = mailbox.pending_file(conn, db, int(rows[0]["id"]))
+        name_b, data_b = mailbox.pending_file(conn, db, int(rows[1]["id"]))
+    assert (name_a, data_a) == ("bill.csv", b"first-file")
+    assert (name_b, data_b) == ("bill.csv", b"second-file")
+
+
 def test_living_allowance_leaves_queue_and_is_not_side_income(client):
     _upload(client, FIXTURES / "wechat_2026-12_demo.xlsx")
     review = client.get("/api/review?month=2026-12&queue=side").json()
