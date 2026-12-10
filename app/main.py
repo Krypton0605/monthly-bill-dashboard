@@ -20,7 +20,15 @@ from app.exporting import export_excel, export_markdown
 from app.importing import import_bytes
 from app.mailbox import get_settings, list_pending, mark_imported, pending_file, save_settings, scan_mailbox
 from app.parsing import ParseError
-from app.refunds import ReviewError, confirm_full, confirm_partial, dismiss_unmatched, reject_link
+from app.refunds import (
+    ReviewError,
+    confirm_full,
+    confirm_inline,
+    confirm_partial,
+    dismiss_inline,
+    dismiss_unmatched,
+    reject_link,
+)
 from app.reporting import MONTH_QUEUES, build_category_orders, build_day, build_review, build_summary
 from app.reviews import confirm_category, confirm_income
 
@@ -105,14 +113,19 @@ def create_app(
     @app.post("/api/review/refund")
     def review_refund(payload: dict = Body(...)):
         action = payload.get("action")
-        if action == "dismiss_unmatched":
+        if action in {"dismiss_unmatched", "confirm_inline", "dismiss_inline"}:
             try:
                 tx_id = int(payload.get("tx_id"))
             except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail="缺少要移出退款审核的流水。") from exc
+                raise HTTPException(status_code=400, detail="缺少要处理的流水。") from exc
             try:
                 with session(path) as conn:
-                    dismiss_unmatched(conn, tx_id)
+                    if action == "dismiss_unmatched":
+                        dismiss_unmatched(conn, tx_id)
+                    elif action == "confirm_inline":
+                        confirm_inline(conn, tx_id)
+                    else:
+                        dismiss_inline(conn, tx_id)
             except ReviewError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
             return {"ok": True}

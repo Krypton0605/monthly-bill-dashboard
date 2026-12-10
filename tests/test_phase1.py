@@ -73,6 +73,56 @@ def test_refund_order_pair_and_suspected_window(client):
     assert november_after["spending_cents"] == 1600 + 1500
 
 
+def test_classic_inline_refund_stays_in_spend_until_confirmed(client):
+    classic = FIXTURES / "alipay_classic_2026-11_demo.csv"
+    uploaded = client.post(
+        "/api/import",
+        files={"file": (classic.name, classic.read_bytes())},
+        data={"password": ""},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    before = client.get("/api/summary?month=2026-11").json()
+    assert before["spending_cents"] == 2850
+    cases = client.get("/api/review?month=2026-11&queue=refund").json()["items"]
+    inline = [item for item in cases if item["kind"] == "inline"]
+    assert len(inline) == 1
+    assert inline[0]["inline_refund_cents"] == 250
+    assert inline[0]["original"]["merchant"] == "青石药店（演示）"
+    assert inline[0]["original"]["amount_cents"] == 1250
+    page = (ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "confirm_inline" in page
+    confirmed = client.post(
+        "/api/review/refund",
+        json={"action": "confirm_inline", "tx_id": inline[0]["original"]["id"]},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    after = client.get("/api/summary?month=2026-11").json()
+    assert after["spending_cents"] == 2600
+    assert client.get("/api/review?month=2026-11&queue=refund").json()["items"] == []
+
+    dismiss_csv = (
+        "交易号,付款时间,交易对方,商品名称,金额(元),收/支,交易状态,成功退款(元)\n"
+        "D202611040001,2026-11-04 10:00:01,演示店,退款演示,8.00,支出,交易成功,3.00\n"
+    )
+    second = client.post(
+        "/api/import",
+        files={"file": ("inline-dismiss.csv", dismiss_csv.encode("utf-8"))},
+        data={"password": ""},
+    )
+    assert second.status_code == 200, second.text
+    with_extra = client.get("/api/summary?month=2026-11").json()["spending_cents"]
+    assert with_extra == 2600 + 800
+    pending = client.get("/api/review?month=2026-11&queue=refund").json()["items"]
+    extra = next(item for item in pending if item["kind"] == "inline")
+    dismissed = client.post(
+        "/api/review/refund",
+        json={"action": "dismiss_inline", "tx_id": extra["original"]["id"]},
+    )
+    assert dismissed.status_code == 200, dismissed.text
+    assert client.get("/api/summary?month=2026-11").json()["spending_cents"] == with_extra
+    assert client.get("/api/review?month=2026-11&queue=refund").json()["items"] == []
+
+
 def test_category_rule_and_side_income(client):
     _upload(client, FIXTURES / "wechat_2026-12_demo.xlsx")
     review = client.get("/api/review?month=2026-12&queue=category").json()
