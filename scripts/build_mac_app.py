@@ -185,12 +185,16 @@ def build_bundle(output: Path = BUNDLE_DIR) -> Path:
         "NSAppTransportSecurity": {
             "NSAllowsLocalNetworking": True,
         },
-        "WorkbenchProjectRoot": str(ROOT),
     }
     with (output / "Contents" / "Info.plist").open("wb") as fh:
         plistlib.dump(info, fh)
     (output / "Contents" / "PkgInfo").write_text("APPL????", encoding="ascii")
     return output
+
+
+def launcher_project_root(bundle_path: Path) -> Path:
+    """Repo root the Dock launcher should use: the directory that contains the .app."""
+    return Path(bundle_path).resolve().parent
 
 
 if __name__ == "__main__":
