@@ -672,7 +672,7 @@ def test_desktop_app_bundle_and_quit_button_present():
     assert 'id="quit-btn"' in html
     assert 'id="closed-view"' in html
     assert "styles.css?v=13" in html
-    assert "app.js?v=13" in html
+    assert "app.js?v=14" in html
 
     bundle = ROOT / "月末账单工作台.app"
     executable = bundle / "Contents" / "MacOS" / "WorkbenchLauncher"

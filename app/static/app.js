@@ -957,7 +957,7 @@ async function loadMailSettings() {
   const data = await response.json();
   $("mail-host").value = data.host || "";
   $("mail-port").value = data.port || 993;
-  $("mail-security").value = data.security || "ssl";
+  $("mail-security").value = data.security === "starttls" ? "starttls" : "ssl";
   $("mail-username").value = data.username || "";
   $("mail-folder").value = data.folder || "INBOX";
 }
