@@ -7,6 +7,7 @@ import imaplib
 import os
 import re
 import sqlite3
+import uuid
 from email.header import decode_header, make_header
 from email.message import Message
 from pathlib import Path
@@ -205,12 +206,8 @@ def _remember(conn, db_path: Path, message_id, uid, subject, sender, received, f
     ).fetchone()
     if existing:
         return False
-    safe = re.sub(r"[^0-9A-Za-z._\u4e00-\u9fff-]+", "_", filename)[:80] or "attachment"
     directory = db_path.parent / MAIL_DIR_NAME
-    directory.mkdir(parents=True, exist_ok=True)
-    stamp = utc_now().replace(":", "").replace("-", "")
-    stored = directory / f"{stamp}_{safe}"
-    stored.write_bytes(payload)
+    stored = _store_attachment(directory, filename, payload)
     relative = f"{MAIL_DIR_NAME}/{stored.name}"
     guess = "wechat" if "微信" in f"{subject} {filename}" or "wechat" in filename.lower() else ""
     if "支付宝" in f"{subject} {filename}" or "alipay" in filename.lower():
@@ -225,6 +222,23 @@ def _remember(conn, db_path: Path, message_id, uid, subject, sender, received, f
         (message_id, uid, subject[:300], sender[:300], received[:120], filename, relative, len(payload), guess, utc_now()),
     )
     return True
+
+
+def _store_attachment(directory: Path, filename: str, payload: bytes) -> Path:
+    """Write one attachment to its own file. Same name in the same second must not clobber."""
+    directory.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^0-9A-Za-z._\u4e00-\u9fff-]+", "_", filename)[:80] or "attachment"
+    stamp = utc_now().replace(":", "").replace("-", "")
+    for _ in range(8):
+        stored = directory / f"{stamp}_{uuid.uuid4().hex[:8]}_{safe}"
+        try:
+            fd = os.open(stored, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        return stored
+    raise ReviewError("附件缓存文件名冲突，请再扫描一次。")
 
 
 def _database_path(conn: sqlite3.Connection) -> Path:

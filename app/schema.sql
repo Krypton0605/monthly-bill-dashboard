@@ -2,6 +2,8 @@
 -- Later steps (refund confirmation, review, IMAP) should extend these tables,
 -- not replace them. 未分类 is the absence of a category, not a stored value.
 
+-- version stays 1 in this file. app.db advances it after one-time data fixes.
+-- ON CONFLICT DO NOTHING keeps a database that has already moved past 1.
 CREATE TABLE IF NOT EXISTS schema_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     version INTEGER NOT NULL
