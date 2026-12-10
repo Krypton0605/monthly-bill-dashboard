@@ -303,4 +303,10 @@ def _yuan_to_cents(value) -> int:
     return int(quantized * 100)
 
 
-app = create_app()
+def __getattr__(name: str):
+    """Build the ASGI app on first use so importing this module does not create a database."""
+    if name == "app":
+        application = create_app()
+        globals()["app"] = application
+        return application
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

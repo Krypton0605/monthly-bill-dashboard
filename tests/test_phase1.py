@@ -1,4 +1,3 @@
-import email
 import io
 from email.message import EmailMessage
 from pathlib import Path
@@ -6,7 +5,6 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from app.mailbox import looks_like_statement
-from app.refunds import match_pending
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
@@ -257,6 +255,24 @@ def _tiny_wechat(rows):
     buffer = io.BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+def test_importing_the_app_does_not_create_a_database(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    database = tmp_path / "import-side-effect.sqlite"
+    completed = subprocess.run(
+        [sys.executable, "-c", "import app.main"],
+        cwd=ROOT,
+        env={**os.environ, "WORKBENCH_DB": str(database)},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert not database.exists()
+
 
 def test_server_stays_on_loopback_and_rejects_foreign_writes(client):
     import pytest

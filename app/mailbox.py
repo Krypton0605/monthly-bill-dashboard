@@ -15,7 +15,6 @@ from pathlib import Path
 from app.db import utc_now
 from app.refunds import ReviewError
 
-ROOT = Path(__file__).resolve().parents[1]
 MAIL_DIR_NAME = "mail"
 _SECRET_MARKER = "stored-in-mailbox-secret"
 _ALLOWED_SECURITY = {"ssl", "starttls"}

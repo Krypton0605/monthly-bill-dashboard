@@ -56,7 +56,7 @@ def match_pending(conn: sqlite3.Connection) -> int:
 
 
 def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
-    start, end = _month_bounds(month)
+    start, end = month_bounds(month)
     cases = []
     links = conn.execute(
         """
@@ -474,7 +474,7 @@ def _parse_time(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
 
 
-def _month_bounds(month: str) -> tuple[str, str]:
+def month_bounds(month: str) -> tuple[str, str]:
     year, mon = (int(part) for part in month.split("-"))
     start = f"{year:04d}-{mon:02d}-01 00:00:00"
     if mon == 12:
