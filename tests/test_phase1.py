@@ -208,6 +208,31 @@ def _tiny_wechat(rows):
     workbook.save(buffer)
     return buffer.getvalue()
 
+def test_partial_refund_cannot_exceed_the_refund_itself(client):
+    book = _tiny_wechat(
+        [
+            ("2026-11-08 09:00:00", "商户消费", "演示药店", "感冒药", "支出", "100.00", "CAP-ORIGIN", "CAP-ORDER"),
+            ("2026-11-09 09:00:00", "退款", "演示药店", "退款", "收入", "30.00", "CAP-REFUND", "CAP-ORDER"),
+        ]
+    )
+    assert client.post("/api/import", files={"file": ("cap.xlsx", book)}, data={"password": ""}).status_code == 200
+    cases = client.get("/api/review?month=2026-11&queue=refund").json()["items"]
+    pair = next(item for item in cases if item["kind"] == "pair" and item["refund"]["amount_cents"] == 3000)
+    too_much = client.post(
+        "/api/review/refund",
+        json={"link_id": pair["id"], "action": "partial", "amount": "90.00"},
+    )
+    assert too_much.status_code == 400
+    assert "退回" in too_much.json()["detail"]
+    assert client.get("/api/summary?month=2026-11").json()["spending_cents"] == 10000
+    accepted = client.post(
+        "/api/review/refund",
+        json={"link_id": pair["id"], "action": "partial", "amount": "30.00"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert client.get("/api/summary?month=2026-11").json()["spending_cents"] == 7000
+
+
 def test_living_allowance_leaves_queue_and_is_not_side_income(client):
     _upload(client, FIXTURES / "wechat_2026-12_demo.xlsx")
     review = client.get("/api/review?month=2026-12&queue=side").json()
