@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>月末官方账单整理工作台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=13">
+</head>
+<body>
+  <div class="page">
+    <header class="top">
+      <a class="brand" id="brand" href="/">
+        <span class="seal" aria-hidden="true">账</span>
+        <span class="brand-text">
+          <span class="brand-title">月末官方账单整理工作台</span>
+          <span class="brand-sub">整理已经导出的微信、支付宝官方账单。数据只留在这台电脑上。</span>
+        </span>
+      </a>
+      <div class="top-actions">
+        <div class="month-field">
+          <span id="month-caption">月份</span>
+          <button type="button" id="month-button" class="month-button" aria-haspopup="dialog" aria-controls="month-dialog" aria-expanded="false" aria-labelledby="month-caption month-label">
+            <span id="month-label">选择月份</span>
+          </button>
+        </div>
+        <a id="review-link" class="chip chip-review" href="/review?queue=refund">待审核 <strong id="review-count">0</strong></a>
+        <a id="import-link" class="chip chip-import" href="/import">导入</a>
+        <button type="button" id="quit-btn" class="chip chip-quit" title="停止本机服务并退出工作台">退出工作台</button>
+      </div>
+    </header>
+
+    <main id="home-view">
+      <p id="home-alert" class="banner info" hidden></p>
+      <div class="workspace">
+        <section class="panel">
+          <div class="panel-head">
+            <h2 id="cal-title">月历</h2>
+            <p id="cal-meta" class="meta"></p>
+          </div>
+          <p class="legend">
+            <span><i class="swatch spend"></i>当天支出合计</span>
+            <span><i class="swatch extra"></i>已确认外快</span>
+          </p>
+          <p class="fine">上面是当天净支出，已经扣掉你确认过的退款。没确认的分类先算在「未分类」。下面的外快只统计确认过的。</p>
+          <div id="calendar" class="calendar" role="grid" aria-label="本月日历"></div>
+          <p id="cross-note" class="fine warn-text" hidden></p>
+          <section class="day-panel" aria-live="polite">
+            <h3 id="day-title">点某一天查看当天流水</h3>
+            <div id="day-list"></div>
+          </section>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>本月衣食住行</h2>
+            <p id="report-total" class="meta"></p>
+          </div>
+          <div id="totals" class="totals"></div>
+          <div class="chart-toolbar">
+            <div class="segmented" role="group" aria-label="图表">
+              <button type="button" id="mode-donut" aria-pressed="true">构成</button>
+              <button type="button" id="mode-trend" aria-pressed="false">每日趋势</button>
+            </div>
+            <label class="drill-field">小类
+              <select id="drill">
+                <option value="">衣食住行构成</option>
+              </select>
+            </label>
+          </div>
+          <div id="chart" class="chart"></div>
+          <div class="side-block">
+            <div class="panel-head">
+              <h3>外快</h3>
+              <p class="export-row">
+                <a id="export-md" href="#">导出 Markdown</a>
+                <a id="export-xlsx" href="#">导出 Excel</a>
+              </p>
+            </div>
+            <div id="side-list"></div>
+            <div class="panel-head" style="margin-top:1rem">
+              <h3>余额宝收入</h3>
+            </div>
+            <div id="yuebao-list"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <main id="import-view" hidden>
+      <section class="panel import-panel">
+        <h2>导入官方账单</h2>
+        <p class="lead">上传已经解压的微信「用于个人对账」Excel，或支付宝交易记录 CSV。若是官方发来的加密压缩包，把解压密码填在下面（微信密码在微信支付服务号或下载记录里，一般不在邮件正文）。也可以在下面用只读邮箱把官方附件列出来，再自己决定导不导入。</p>
+        <form id="import-form">
+          <label class="drop" id="drop">
+            <span>选择文件</span>
+            <input id="file" name="file" type="file" accept=".xlsx,.xls,.csv,.zip,application/zip,text/csv">
+          </label>
+          <label class="password-field">解压密码（可选）
+            <input id="password" name="password" type="password" autocomplete="off" placeholder="只有压缩包才需要">
+          </label>
+          <button type="submit" id="import-submit" class="primary">开始导入</button>
+        </form>
+        <p id="import-result" class="banner" hidden></p>
+        <p class="fine">同一交易单号再次导入会跳过，不会覆盖已经记下的分类。微信和支付宝如果时间接近、金额相同，只会标出来，不会自动删掉其中一笔。</p>
+        <h3 class="section-title">邮箱里的附件</h3>
+        <p class="fine">只读扫描。授权码存在本机数据库，不会拿去请求别的服务。设置在 <a href="/settings">邮箱设置</a>。</p>
+        <div id="mail-list"></div>
+      </section>
+    </main>
+
+    <main id="settings-view" hidden>
+      <section class="panel import-panel">
+        <h2>邮箱设置</h2>
+        <p class="lead">只用来列出微信、支付宝发来的账单附件。不会登录 App，也不会替你申请导出。</p>
+        <form id="mail-form">
+          <label class="password-field">服务器
+            <input id="mail-host" name="host" autocomplete="off" placeholder="imap.example.com">
+          </label>
+          <label class="password-field">端口
+            <input id="mail-port" name="port" inputmode="numeric" value="993">
+          </label>
+          <label class="password-field">加密
+            <select id="mail-security" name="security">
+              <option value="ssl">SSL</option>
+              <option value="starttls">STARTTLS</option>
+              <option value="none">不加密</option>
+            </select>
+          </label>
+          <label class="password-field">账号
+            <input id="mail-username" name="username" autocomplete="off">
+          </label>
+          <label class="password-field">密码或授权码
+            <input id="mail-secret" name="secret" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的授权码">
+          </label>
+          <label class="password-field">文件夹（可选）
+            <input id="mail-folder" name="folder" value="INBOX">
+          </label>
+          <button type="submit" class="primary" id="mail-save">保存</button>
+          <button type="button" class="primary" id="mail-scan">扫描账单邮件</button>
+        </form>
+        <p id="mail-result" class="banner" hidden></p>
+      </section>
+    </main>
+
+    <main id="review-view" hidden>
+      <section class="panel">
+        <p class="back-row"><a id="review-back" class="back-link" href="/">返回</a></p>
+        <h2>待审核</h2>
+        <p id="review-note" class="lead"></p>
+        <nav class="tabs" aria-label="审核队列">
+          <a id="tab-refund" data-queue="refund" href="/review?queue=refund">退款 <span></span></a>
+          <a id="tab-category" data-queue="category" href="/review?queue=category">分类 <span></span></a>
+          <a id="tab-side" data-queue="side" href="/review?queue=side">收入 <span></span></a>
+        </nav>
+        <div id="review-list"></div>
+      </section>
+    </main>
+
+    <main id="orders-view" hidden>
+      <section class="panel">
+        <p class="back-row"><a id="orders-back" class="back-link" href="/">返回</a></p>
+        <h2 id="orders-title">小类订单</h2>
+        <p id="orders-meta" class="meta"></p>
+        <div id="orders-list"></div>
+      </section>
+    </main>
+
+    <dialog id="month-dialog" class="month-dialog" aria-labelledby="month-dialog-title">
+      <div class="month-dialog-head">
+        <button type="button" id="month-prev-year" aria-label="上一年">‹</button>
+        <h2 id="month-dialog-title">选择月份</h2>
+        <button type="button" id="month-next-year" aria-label="下一年">›</button>
+      </div>
+      <div id="month-grid" class="month-grid"></div>
+      <p class="fine">有圆点的月份已经导入过账单。</p>
+      <form method="dialog">
+        <button type="submit" class="month-dialog-close">关闭</button>
+      </form>
+    </dialog>
+
+    <main id="closed-view" hidden>
+      <section class="panel import-panel">
+        <h2>工作台已安全关闭</h2>
+        <p class="lead">本机服务已停止，所有流水与确认过的分类都留在 <code>data/workbench.sqlite</code> 里。</p>
+        <p class="fine">现在可以直接关闭这个浏览器标签页；下次要用时，双击「月末账单工作台」重新打开即可。</p>
+      </section>
+    </main>
+
+    <footer class="foot">本地工作台 · 邮箱授权码只留在这台电脑 · 不上传账单文件</footer>
+  </div>
+  <script src="/static/app.js?v=13"></script>
+</body>
+</html>
