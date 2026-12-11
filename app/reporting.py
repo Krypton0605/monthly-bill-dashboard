@@ -243,6 +243,7 @@ def build_category_orders(conn: sqlite3.Connection, month: str, category: str, s
         (start, end),
     ).fetchall()
     flagged = _flagged_ids(conn, [row["id"] for row in rows])
+    pending_refund_ids = open_case_tx_ids(conn, month)
     items = []
     total = 0
     for row in rows:
@@ -252,7 +253,7 @@ def build_category_orders(conn: sqlite3.Connection, month: str, category: str, s
         row_category, row_subcategory, amount = sliced
         if row_category != category or row_subcategory != subcategory:
             continue
-        item = serialize_tx(row, row["id"] in flagged)
+        item = serialize_tx(row, row["id"] in flagged, pending_refund_ids)
         item["net_cents"] = amount
         items.append(item)
         total += amount
@@ -278,6 +279,7 @@ def build_day(conn: sqlite3.Connection, day: str) -> dict:
         (start, end),
     ).fetchall()
     flagged = _flagged_ids(conn, [row["id"] for row in rows])
+    pending_refund_ids = open_case_tx_ids(conn, day[:7])
     spending = 0
     side = 0
     items = []
@@ -285,7 +287,10 @@ def build_day(conn: sqlite3.Connection, day: str) -> dict:
         spending += net_spend_cents(row)
         if row["confirmed_income_bucket"] == "外快":
             side += row["amount_cents"]
-        items.append(serialize_tx(row, row["id"] in flagged))
+        # 中性交易仍留在库里，但不出现在当天明细。
+        if row["direction"] == "neutral":
+            continue
+        items.append(serialize_tx(row, row["id"] in flagged, pending_refund_ids))
     return {
         "date": day,
         "spending_cents": spending,
@@ -363,7 +368,11 @@ def _subcategory_options(conn: sqlite3.Connection) -> list[dict]:
     return options
 
 
-def serialize_tx(row: sqlite3.Row, cross_platform: bool) -> dict:
+def serialize_tx(
+    row: sqlite3.Row,
+    cross_platform: bool,
+    pending_refund_ids: set[int] | None = None,
+) -> dict:
     category = row["confirmed_category"] or row["suggested_category"]
     subcategory = row["confirmed_subcategory"] or row["suggested_subcategory"]
     if row["confirmed_category"]:
@@ -401,6 +410,7 @@ def serialize_tx(row: sqlite3.Row, cross_platform: bool) -> dict:
         "confidence": float(row["suggestion_confidence"] or 0),
         "cross_platform": cross_platform,
         "refund_candidate": bool(row["refund_candidate"]),
+        "refund_pending": pending_refund_ids is not None and int(row["id"]) in pending_refund_ids,
         "refund_status": row["refund_match_status"],
         "refund_offset_cents": int(row["refund_offset_cents"] or 0),
         "folded": _folded(row),
