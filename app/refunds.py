@@ -10,6 +10,9 @@ from app.categorize import is_failed_status, normalize_merchant
 from app.db import utc_now
 
 WINDOW = timedelta(days=45)
+# A confirmed link with this note ties a return to a refund already deducted from the expense text.
+STATED_REFUND_NOTE = "covers_stated_refund"
+
 METHOD_LABELS = {
     "order_id": "交易单号对上了",
     "merchant_order": "商家订单号对上了",
@@ -322,14 +325,21 @@ def reject_link(conn: sqlite3.Connection, link_id: int) -> None:
 
 def _apply_offset(conn, link, original, refund, offset_cents: int, status: str) -> None:
     now = utc_now()
-    total_offset = min(int(original["amount_cents"]), int(original["refund_offset_cents"] or 0) + offset_cents)
+    already = int(original["refund_offset_cents"] or 0)
+    additional = offset_cents
+    note = ""
+    # The expense text and the later return can be the same refund. Deduct it once.
+    if int(refund["amount_cents"]) == _stated_refund_credit(conn, original):
+        additional = 0
+        note = STATED_REFUND_NOTE
+    total_offset = min(int(original["amount_cents"]), already + additional)
     conn.execute(
         """
         UPDATE refund_links
-        SET status = ?, offset_cents = ?, updated_at = ?
+        SET status = ?, offset_cents = ?, note = ?, updated_at = ?
         WHERE id = ?
         """,
-        (status, offset_cents, now, int(link["id"])),
+        (status, offset_cents, note, now, int(link["id"])),
     )
     conn.execute(
         """
@@ -353,6 +363,43 @@ def _apply_offset(conn, link, original, refund, offset_cents: int, status: str) 
 
 def _remaining_cents(original: sqlite3.Row) -> int:
     return max(0, int(original["amount_cents"]) - int(original["refund_offset_cents"] or 0))
+
+
+def _stated_refund_credit(conn: sqlite3.Connection, original: sqlite3.Row) -> int:
+    """Refund already deducted from the expense's own text, and not yet tied to a return.
+
+    Pair offsets are stored on refund_links. Anything left over was confirmed from the
+    status line or the 成功退款 column. A later return of that same amount is not a second refund.
+    """
+    stated = _stated_refund_cents(original)
+    if stated <= 0:
+        return 0
+    already = int(original["refund_offset_cents"] or 0)
+    if already < stated:
+        return 0
+    linked = conn.execute(
+        """
+        SELECT COALESCE(SUM(offset_cents), 0) AS total
+        FROM refund_links
+        WHERE original_tx_id = ?
+          AND status IN ('confirmed', 'partial')
+          AND note != ?
+        """,
+        (int(original["id"]), STATED_REFUND_NOTE),
+    ).fetchone()
+    credit = already - int(linked["total"] or 0)
+    if credit < stated:
+        return 0
+    consumed = conn.execute(
+        """
+        SELECT id FROM refund_links
+        WHERE original_tx_id = ? AND status IN ('confirmed', 'partial') AND note = ?
+        """,
+        (int(original["id"]), STATED_REFUND_NOTE),
+    ).fetchone()
+    if consumed is not None:
+        return 0
+    return stated
 
 
 def _load_link(conn, link_id: int):
