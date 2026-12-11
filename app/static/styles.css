@@ -513,3 +513,8 @@ details.folded { margin-top: 8px; color: var(--muted); }
 .back-link:hover { border-color: var(--seal); }
 
 .tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) auto; }
+
+a.tag.refund { cursor: pointer; text-decoration: underline; }
+.case.is-focus { outline: 2px solid var(--seal); }
+
+.fine.unclear { color: var(--seal); }

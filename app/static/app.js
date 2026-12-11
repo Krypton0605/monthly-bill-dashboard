@@ -167,14 +167,14 @@ function renderBanner(summary) {
 function renderCalendar(summary) {
   const calendar = $("calendar");
   calendar.replaceChildren();
-  ["一", "二", "三", "四", "五", "六", "日"].forEach((label) => {
+  ["日", "一", "二", "三", "四", "五", "六"].forEach((label) => {
     const cell = document.createElement("div");
     cell.className = "weekday";
     cell.textContent = label;
     calendar.append(cell);
   });
   const [year, month] = summary.month.split("-").map(Number);
-  const lead = (new Date(year, month - 1, 1).getDay() + 6) % 7;
+  const lead = new Date(year, month - 1, 1).getDay();
   for (let i = 0; i < lead; i += 1) {
     const pad = document.createElement("div");
     pad.className = "day-pad";
@@ -537,7 +537,7 @@ function transactionItem(tx, options) {
   }
   if (tx.cross_platform) tags.append(tag("可能与另一平台重复", "flag"));
   if (tx.refund_status === "partial") tags.append(tag(`已确认部分退款 ${yuan(tx.refund_offset_cents)}`, "refund"));
-  else if (tx.refund_candidate && tx.refund_status !== "confirmed") tags.append(tag("退款待确认", "refund"));
+  else if (tx.refund_candidate && tx.refund_status !== "confirmed") tags.append(refundReviewLink(tx));
   if (!tx.counts_as_spending && tx.direction === "out") tags.append(tag("未计入"));
   body.append(who, desc, tags);
   const money = document.createElement("div");
@@ -553,6 +553,15 @@ function tag(text, kind) {
   span.className = kind ? `tag ${kind}` : "tag";
   span.textContent = text;
   return span;
+}
+
+function refundReviewLink(tx) {
+  const link = document.createElement("a");
+  link.className = "tag refund";
+  link.textContent = "退款待确认";
+  const month = (tx.transacted_at || "").slice(0, 7) || state.month;
+  link.href = `/review?month=${month}&queue=refund&tx=${tx.id}`;
+  return link;
 }
 
 async function loadReview() {
@@ -588,16 +597,45 @@ async function loadReview() {
   if (queue === "refund") data.items.forEach((item) => host.append(refundCard(item)));
   if (queue === "category") data.items.forEach((item) => host.append(categoryCard(item, data.subcategories)));
   if (queue === "side") data.items.forEach((item) => host.append(incomeCard(item)));
+  const focus = params.get("tx");
+  if (queue === "refund" && focus) {
+    const card = [...host.querySelectorAll(".case")].find((node) => (node.dataset.txIds || "").split(",").includes(focus));
+    if (card) {
+      card.classList.add("is-focus");
+      card.scrollIntoView({ block: "center" });
+    }
+  }
 }
 
 function refundCard(item) {
   const card = document.createElement("article");
   card.className = "case";
+  const ids = [];
+  if (item.original && item.original.id != null) ids.push(String(item.original.id));
+  if (item.refund && item.refund.id != null) ids.push(String(item.refund.id));
+  if (item.id != null) ids.push(String(item.id));
+  card.dataset.txIds = ids.join(",");
   const title = document.createElement("h4");
   title.textContent = item.method_label;
   card.append(title);
   if (item.original) card.append(miniLine("原支出", item.original));
+  else if (item.original_candidates && item.original_candidates.length) {
+    item.original_candidates.forEach((row) => card.append(miniLine("原支出", row)));
+  } else if (item.kind === "unmatched") {
+    const missing = document.createElement("p");
+    missing.textContent = "原支出 · 没有找到能对上的付款";
+    card.append(missing);
+  }
+  if (item.original_note) card.append(fineNote(item.original_note, item.original_unclear));
   if (item.refund) card.append(miniLine("退回", item.refund));
+  else if (item.refund_returns && item.refund_returns.length) {
+    item.refund_returns.forEach((row) => card.append(miniLine("退回", row)));
+  } else if (item.kind === "inline") {
+    const missing = document.createElement("p");
+    missing.textContent = "退回 · 没有找到单独的退回流水";
+    card.append(missing);
+  }
+  if (item.refund_return_note) card.append(fineNote(item.refund_return_note, item.refund_return_unclear));
   if (item.kind === "pair") {
     const remaining = item.original
       ? (item.original.remaining_cents ?? Math.max(0, item.original.amount_cents - (item.original.refund_offset_cents || 0)))
@@ -642,7 +680,9 @@ function refundCard(item) {
     const stated = item.inline_refund_cents || 0;
     const note = document.createElement("p");
     note.className = "fine";
-    note.textContent = `账单「成功退款」${yuan(stated)} 元。不确认就不会从支出里扣。`;
+    note.textContent = item.method === "status_refund"
+      ? `账单状态写了退款 ${yuan(stated)} 元。不确认就不会从支出里扣。`
+      : `账单「成功退款」${yuan(stated)} 元。不确认就不会从支出里扣。`;
     const actions = document.createElement("div");
     actions.className = "actions";
     const accept = document.createElement("button");
@@ -815,6 +855,13 @@ function incomeCard(item) {
   });
   card.append(hint, actions, whitelist);
   return card;
+}
+
+function fineNote(text, unclear) {
+  const note = document.createElement("p");
+  note.className = unclear ? "fine unclear" : "fine";
+  note.textContent = text;
+  return note;
 }
 
 function miniLine(label, row) {

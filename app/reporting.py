@@ -285,6 +285,9 @@ def build_day(conn: sqlite3.Connection, day: str) -> dict:
         spending += net_spend_cents(row)
         if row["confirmed_income_bucket"] == "外快":
             side += row["amount_cents"]
+        # 中性交易仍留在库里，但不出现在当天明细。
+        if row["direction"] == "neutral":
+            continue
         items.append(serialize_tx(row, row["id"] in flagged))
     return {
         "date": day,

@@ -87,8 +87,7 @@ def test_neutral_rows_are_excluded_and_generic_category_is_not_forced(client):
     _upload(client, ALIPAY)
     recharge = client.get("/api/days/2026-12-16").json()
     assert recharge["spending_cents"] == 0
-    assert {item["direction"] for item in recharge["transactions"]} == {"neutral"}
-    assert any(item["direction_label"] == "中性交易" for item in recharge["transactions"])
+    assert recharge["transactions"] == []
     generic = client.get("/api/days/2026-12-08").json()
     row = generic["transactions"][0]
     assert row["platform_category"] == "消费"
@@ -335,7 +334,7 @@ def test_taxonomy_includes_water_metro_train_taxi_not_traffic():
     assert by_pattern["高德打车"] == ("行", "打车")
 
 
-def test_yuebao_income_auto_confirms_and_neutrals_skip_review(client):
+def test_yuebao_income_auto_confirms_and_neutrals_skip_review(client, tmp_path):
     body = (
         "支付宝交易记录明细查询\n"
         "----------------------支付宝（中国）网络技术有限公司 电子客户回单----------------------\n"
@@ -362,16 +361,25 @@ def test_yuebao_income_auto_confirms_and_neutrals_skip_review(client):
     assert by_order["YUEBAO20261203001"]["income_bucket_origin"] == "confirmed"
     assert by_order["PAY20261203001"]["direction"] == "out"
     assert by_order["PAY20261203001"]["counts_as_spending"] is True
-    assert by_order["NEU20261203001"]["direction"] == "neutral"
-    assert by_order["NEU20261203001"]["counts_as_spending"] is False
+    assert "NEU20261203001" not in by_order
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / "ledger.sqlite")
+    neutral = conn.execute(
+        "SELECT id, direction FROM transactions WHERE order_id = ?",
+        ("NEU20261203001",),
+    ).fetchone()
+    conn.close()
+    assert neutral is not None
+    assert neutral[1] == "neutral"
     side = client.get("/api/review?month=2026-12&queue=side").json()
     ids = {item["id"] for item in side["items"]}
     assert by_order["YUEBAO20261203001"]["id"] not in ids
-    assert by_order["NEU20261203001"]["id"] not in ids
+    assert neutral[0] not in ids
     assert by_order["IN20261203001"]["id"] in ids
     rejected = client.post(
         "/api/review/income",
-        json={"tx_id": by_order["NEU20261203001"]["id"], "bucket": "内部转账/还款", "whitelist": False},
+        json={"tx_id": neutral[0], "bucket": "内部转账/还款", "whitelist": False},
     )
     assert rejected.status_code == 400
     assert "中性" in rejected.json()["detail"]
@@ -734,8 +742,8 @@ def test_desktop_app_bundle_and_quit_button_present():
     html = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
     assert 'id="quit-btn"' in html
     assert 'id="closed-view"' in html
-    assert "styles.css?v=13" in html
-    assert "app.js?v=14" in html
+    assert "styles.css?v=15" in html
+    assert "app.js?v=17" in html
 
     bundle = ROOT / "月末账单工作台.app"
     executable = bundle / "Contents" / "MacOS" / "WorkbenchLauncher"
