@@ -537,7 +537,7 @@ function transactionItem(tx, options) {
   }
   if (tx.cross_platform) tags.append(tag("可能与另一平台重复", "flag"));
   if (tx.refund_status === "partial") tags.append(tag(`已确认部分退款 ${yuan(tx.refund_offset_cents)}`, "refund"));
-  else if (tx.refund_candidate && tx.refund_status !== "confirmed") tags.append(refundReviewLink(tx));
+  else if (tx.refund_pending) tags.append(refundReviewLink(tx));
   if (!tx.counts_as_spending && tx.direction === "out") tags.append(tag("未计入"));
   body.append(who, desc, tags);
   const money = document.createElement("div");
