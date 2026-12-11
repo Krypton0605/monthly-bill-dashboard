@@ -142,6 +142,9 @@ def _pending_inline_cases(conn: sqlite3.Connection, start: str, end: str) -> lis
         stated = _stated_refund_cents(row)
         if stated <= 0:
             continue
+        # The return already has its own pair card. A second status card would deduct it again.
+        if _return_already_on_another_card(conn, row, stated):
+            continue
         method = "inline_column" if int(row["refunded_amount_cents"] or 0) > 0 else "status_refund"
         cases.append(
             {
@@ -220,6 +223,8 @@ def confirm_inline(conn: sqlite3.Connection, tx_id: int) -> None:
     """Deduct the classic export's 成功退款 column only after the user confirms."""
     row = _load_inline(conn, tx_id)
     stated = _stated_refund_cents(row)
+    if _return_already_on_another_card(conn, row, stated):
+        raise ReviewError("这笔退回已经在另一张卡片上，不能再扣一次。")
     remaining = _remaining_cents(row)
     if remaining <= 0:
         raise ReviewError("这笔原支出已经全额抵消过了。")
@@ -238,6 +243,7 @@ def confirm_inline(conn: sqlite3.Connection, tx_id: int) -> None:
         """,
         (int(row["refund_offset_cents"] or 0) + offset, status, now, tx_id),
     )
+    _bind_order_matched_return(conn, row, stated, status, offset)
 
 
 def dismiss_inline(conn: sqlite3.Connection, tx_id: int) -> None:
@@ -361,6 +367,9 @@ def _apply_offset(conn, link, original, refund, offset_cents: int, status: str) 
     if int(refund["amount_cents"]) == _stated_refund_credit(conn, original):
         additional = 0
         note = STATED_REFUND_NOTE
+    elif _order_matched_status_already_deducted(conn, refund, original):
+        additional = 0
+        note = STATED_REFUND_NOTE
     total_offset = min(int(original["amount_cents"]), already + additional)
     conn.execute(
         """
@@ -460,6 +469,18 @@ def _rejected_originals(conn, refund_id: int) -> set[int]:
 
 
 def _find_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
+    found = _pair_original(conn, refund)
+    if found is None:
+        return None
+    original, _method = found
+    # A still-open status refund already matches this return by order number.
+    # Pairing it to a different expense would open a second confirmable card.
+    if _open_status_card_claims_return(conn, refund, int(original["id"])):
+        return None
+    return found
+
+
+def _pair_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
     rejected = _rejected_originals(conn, int(refund["id"]))
     merchant_order = (refund["merchant_order_id"] or "").strip()
     order_id = (refund["order_id"] or "").strip()
@@ -623,13 +644,147 @@ def _incoming_refunds(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 def _linked_refund_ids(conn: sqlite3.Connection) -> set[int]:
+    """Returns already shown on a pair card, or already confirmed. Don't list them again."""
     rows = conn.execute(
         """
         SELECT refund_tx_id FROM refund_links
-        WHERE status IN ('confirmed', 'partial')
+        WHERE status IN ('suspected', 'confirmed', 'partial')
         """
     ).fetchall()
     return {int(row["refund_tx_id"]) for row in rows}
+
+
+def _same_amount_returns(conn: sqlite3.Connection, original: sqlite3.Row, stated: int) -> list[sqlite3.Row]:
+    """Incoming refund rows in the match window whose amount equals the stated refund."""
+    start = _parse_time(original["transacted_at"])
+    end = start + WINDOW
+    found = []
+    for row in _incoming_refunds(conn):
+        if row["platform"] != original["platform"]:
+            continue
+        when = _parse_time(row["transacted_at"])
+        if when < start or when > end:
+            continue
+        if int(row["amount_cents"]) != stated:
+            continue
+        found.append(row)
+    return found
+
+
+def _return_already_on_another_card(conn: sqlite3.Connection, original: sqlite3.Row, stated: int) -> bool:
+    """True when every return this status line would claim already has a pair card."""
+    rows = _same_amount_returns(conn, original, stated)
+    if not rows:
+        return False
+    return all(_blocking_link(conn, int(row["id"])) for row in rows)
+
+
+def _open_status_card_claims_return(conn, refund, paired_original_id: int) -> bool:
+    """An unresolved status refund shares this return's order number, and the pair does not."""
+    keys = _order_keys(refund)
+    if not keys:
+        return False
+    rejected = _rejected_originals(conn, int(refund["id"]))
+    rows = conn.execute(
+        """
+        SELECT * FROM transactions
+        WHERE direction = 'out' AND platform = ?
+          AND ifnull(refund_offset_cents, 0) = 0
+          AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
+          AND id NOT IN (
+            SELECT original_tx_id FROM refund_links
+            WHERE status IN ('suspected', 'confirmed', 'partial')
+          )
+        """,
+        (refund["platform"],),
+    ).fetchall()
+    owners = [
+        row
+        for row in _eligible_originals(rows, rejected)
+        if _order_keys(row) & keys and _stated_refund_cents(row) == int(refund["amount_cents"])
+    ]
+    if not owners:
+        return False
+    return all(int(row["id"]) != paired_original_id for row in owners)
+
+
+def _bind_order_matched_return(conn, original: sqlite3.Row, stated: int, status: str, deducted: int) -> None:
+    """Remember the one return whose order number matches a status refund just confirmed.
+
+    Without this link, the same return can later pair to a different expense and be deducted again.
+    """
+    matches = [
+        row
+        for row in _same_amount_returns(conn, original, stated)
+        if _order_keys(original) & _order_keys(row) and not _blocking_link(conn, int(row["id"]))
+    ]
+    if len(matches) != 1:
+        return
+    refund = matches[0]
+    existing = conn.execute(
+        "SELECT id FROM refund_links WHERE original_tx_id = ? AND refund_tx_id = ?",
+        (int(original["id"]), int(refund["id"])),
+    ).fetchone()
+    if existing is not None:
+        return
+    now = utc_now()
+    overlap = _order_keys(original) & _order_keys(refund)
+    merchant_order = (original["merchant_order_id"] or "").strip()
+    method = "merchant_order" if merchant_order and merchant_order in overlap else "order_id"
+    conn.execute(
+        """
+        INSERT INTO refund_links (
+            original_tx_id, refund_tx_id, status, method, offset_cents, note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (int(original["id"]), int(refund["id"]), status, method, deducted, STATED_REFUND_NOTE, now, now),
+    )
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_match_status = ?, refund_match_tx_id = ?, refund_candidate = 1,
+            refund_match_method = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (status, int(original["id"]), method, now, int(refund["id"])),
+    )
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_match_tx_id = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (int(refund["id"]), now, int(original["id"])),
+    )
+
+
+def _order_matched_status_already_deducted(conn, refund, original) -> bool:
+    """A different expense already deducted this order-matched status refund."""
+    keys = _order_keys(refund)
+    if not keys:
+        return False
+    amount = int(refund["amount_cents"])
+    rows = conn.execute(
+        """
+        SELECT * FROM transactions
+        WHERE direction = 'out' AND platform = ? AND id != ?
+          AND ifnull(refund_offset_cents, 0) > 0
+        """,
+        (refund["platform"], int(original["id"])),
+    ).fetchall()
+    for row in rows:
+        if not (_order_keys(row) & keys) or _stated_refund_cents(row) != amount:
+            continue
+        taken = conn.execute(
+            """
+            SELECT id FROM refund_links
+            WHERE original_tx_id = ? AND status IN ('confirmed', 'partial') AND note = ?
+            """,
+            (int(row["id"]), STATED_REFUND_NOTE),
+        ).fetchone()
+        if taken is not None:
+            return True
+    return False
 
 
 def _describe_returns(conn: sqlite3.Connection, original: sqlite3.Row, stated: int) -> dict:
