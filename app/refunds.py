@@ -657,7 +657,7 @@ def _describe_returns(conn: sqlite3.Connection, original: sqlite3.Row, stated: i
         else:
             amount_hits.append(row)
 
-    if len(order_hits) == 1 and not merchant_hits:
+    if len(order_hits) == 1:
         return {
             "refund_returns": [_brief(order_hits[0])],
             "refund_return_note": "订单号对上了这笔退回。",
@@ -727,6 +727,7 @@ def _describe_originals(conn: sqlite3.Connection, refund: sqlite3.Row) -> dict:
     """For a refund that has no paired original, list possible original expenses."""
     when = _parse_time(refund["transacted_at"])
     low = (when - WINDOW).strftime("%Y-%m-%d %H:%M:%S")
+    rejected = _rejected_originals(conn, int(refund["id"]))
     rows = conn.execute(
         """
         SELECT * FROM transactions
@@ -738,7 +739,7 @@ def _describe_originals(conn: sqlite3.Connection, refund: sqlite3.Row) -> dict:
     order_hits = []
     merchant_hits = []
     for row in rows:
-        if is_failed_status(row["status"]):
+        if int(row["id"]) in rejected or is_failed_status(row["status"]):
             continue
         if _order_keys(row) & _order_keys(refund):
             order_hits.append(row)
@@ -774,7 +775,7 @@ def _describe_originals(conn: sqlite3.Connection, refund: sqlite3.Row) -> dict:
     merchant = normalize_merchant(refund["merchant"])
     earlier = []
     if merchant:
-        earlier = _earlier_same_merchant_amount(conn, refund, merchant, low, set())
+        earlier = _earlier_same_merchant_amount(conn, refund, merchant, low, rejected)
     if len(earlier) == 1:
         return {
             "original_candidates": [_brief(earlier[0])],
