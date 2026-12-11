@@ -103,7 +103,11 @@ def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
         """,
         (start, end),
     ).fetchall()
+    inline_cases = _pending_inline_cases(conn, start, end)
+    already_shown = _return_ids_on_cards(cases) | _return_ids_on_cards(inline_cases)
     for row in unmatched:
+        if int(row["id"]) in already_shown:
+            continue
         cases.append(
             {
                 "id": None,
@@ -116,7 +120,22 @@ def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
                 **_describe_originals(conn, row),
             }
         )
+    cases.extend(inline_cases)
+    return cases
+
+
+def _pending_inline_cases(conn: sqlite3.Connection, start: str, end: str) -> list[dict]:
+    rejected_originals = {
+        int(row["original_tx_id"])
+        for row in conn.execute(
+            "SELECT original_tx_id FROM refund_links WHERE status = 'rejected'"
+        )
+    }
+    cases = []
     for row in _inline_refund_rows(conn, start, end):
+        # Rejecting a suggested pair already said this expense is not that refund.
+        if int(row["id"]) in rejected_originals:
+            continue
         stated = _stated_refund_cents(row)
         if stated <= 0:
             continue
@@ -135,6 +154,16 @@ def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
             }
         )
     return cases
+
+
+def _return_ids_on_cards(cases: list[dict]) -> set[int]:
+    ids: set[int] = set()
+    for case in cases:
+        if case.get("refund"):
+            ids.add(int(case["refund"]["id"]))
+        for row in case.get("refund_returns") or []:
+            ids.add(int(row["id"]))
+    return ids
 
 
 def count_cases(conn: sqlite3.Connection, month: str) -> int:
