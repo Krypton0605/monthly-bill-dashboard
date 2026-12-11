@@ -470,14 +470,18 @@ def _rejected_originals(conn, refund_id: int) -> set[int]:
 
 def _find_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
     found = _pair_original(conn, refund)
-    if found is None:
+    if found is not None and _open_status_card_claims_return(conn, refund, int(found[0]["id"])):
+        # A still-open status refund already matches this return by order number.
+        # Pairing it to a different expense would open a second confirmable card.
         return None
-    original, _method = found
-    # A still-open status refund already matches this return by order number.
-    # Pairing it to a different expense would open a second confirmable card.
-    if _open_status_card_claims_return(conn, refund, int(original["id"])):
-        return None
-    return found
+    covered = _order_status_already_covered(conn, refund)
+    if covered is None or found is None or int(found[0]["id"]) == int(covered["id"]):
+        return found
+    # The stated refund was confirmed before this return arrived. Link the return to
+    # that expense, where the existing credit keeps the second confirmation from deducting.
+    if _remaining_cents(covered) > 0:
+        return covered, _order_link_method(covered, refund)
+    return None
 
 
 def _pair_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
@@ -758,6 +762,42 @@ def _bind_order_matched_return(conn, original: sqlite3.Row, stated: int, status:
     )
 
 
+def _order_link_method(original: sqlite3.Row, refund) -> str:
+    overlap = _order_keys(original) & _order_keys(refund)
+    merchant_order = (original["merchant_order_id"] or "").strip()
+    if merchant_order and merchant_order in overlap:
+        return "merchant_order"
+    return "order_id"
+
+
+def _order_status_already_covered(conn, refund) -> sqlite3.Row | None:
+    """Expense whose order-matched status refund of this amount is already deducted, and not yet tied to a return."""
+    keys = _order_keys(refund)
+    if not keys:
+        return None
+    amount = int(refund["amount_cents"])
+    rejected = _rejected_originals(conn, int(refund["id"]))
+    rows = conn.execute(
+        """
+        SELECT * FROM transactions
+        WHERE direction = 'out' AND platform = ?
+          AND ifnull(refund_offset_cents, 0) > 0
+        """,
+        (refund["platform"],),
+    ).fetchall()
+    covered = [
+        row
+        for row in rows
+        if int(row["id"]) not in rejected
+        and _order_keys(row) & keys
+        and _stated_refund_cents(row) == amount
+        and _stated_refund_credit(conn, row) == amount
+    ]
+    if not covered:
+        return None
+    return _closest(covered, refund)
+
+
 def _order_matched_status_already_deducted(conn, refund, original) -> bool:
     """A different expense already deducted this order-matched status refund."""
     keys = _order_keys(refund)
@@ -775,6 +815,8 @@ def _order_matched_status_already_deducted(conn, refund, original) -> bool:
     for row in rows:
         if not (_order_keys(row) & keys) or _stated_refund_cents(row) != amount:
             continue
+        if _stated_refund_credit(conn, row) == amount:
+            return True
         taken = conn.execute(
             """
             SELECT id FROM refund_links
