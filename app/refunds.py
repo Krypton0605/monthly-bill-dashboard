@@ -1,4 +1,4 @@
-"""Suggest refund pairs and apply a confirmation. Nothing is hidden before the user confirms."""
+"""Refund review: suggest pairs, confirm before deducting, deduct each refund once."""
 
 from __future__ import annotations
 
@@ -10,9 +10,8 @@ from app.categorize import is_failed_status, normalize_merchant
 from app.db import utc_now
 
 WINDOW = timedelta(days=45)
-# A confirmed link with this note ties a return to a refund already deducted from the expense text.
 STATED_REFUND_NOTE = "covers_stated_refund"
-
+ACTIVE = "('suspected', 'confirmed', 'partial')"
 METHOD_LABELS = {
     "order_id": "交易单号对上了",
     "merchant_order": "商家订单号对上了",
@@ -29,25 +28,153 @@ class ReviewError(Exception):
         self.message = message
 
 
+def order_keys(row: sqlite3.Row) -> set[str]:
+    return {v for v in ((row["order_id"] or "").strip(), (row["merchant_order_id"] or "").strip()) if v}
+
+
+def stated_cents(row: sqlite3.Row) -> int:
+    stated = int(row["refunded_amount_cents"] or 0)
+    if stated > 0:
+        return stated
+    if row["direction"] != "out":
+        return 0
+    status = row["status"] or ""
+    if "退款" not in status:
+        return 0
+    if "全额退款" in status:
+        return int(row["amount_cents"])
+    m = re.search(r"已退款\s*[（(]?\s*[¥￥]?\s*(\d+(?:\.\d+)?)", status)
+    return int(round(float(m.group(1)) * 100)) if m else 0
+
+
+def remaining(row: sqlite3.Row) -> int:
+    return max(0, int(row["amount_cents"]) - int(row["refund_offset_cents"] or 0))
+
+
+class Once:
+    """Claims on a return: settled absorptions, or still-open status cards.
+
+    Same refund only via same-expense stated credit, or a shared order number.
+    No shared order ⇒ OPEN-1 may deduct again. Pairing / cards / confirm ask here;
+    only confirm helpers write offsets and links.
+    """
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def unused_credit(self, expense: sqlite3.Row) -> int:
+        need, have = stated_cents(expense), int(expense["refund_offset_cents"] or 0)
+        if need <= 0 or have < need:
+            return 0
+        real = self.conn.execute(
+            """
+            SELECT COALESCE(SUM(offset_cents), 0) AS total FROM refund_links
+            WHERE original_tx_id = ? AND status IN ('confirmed', 'partial') AND note != ?
+            """,
+            (int(expense["id"]), STATED_REFUND_NOTE),
+        ).fetchone()
+        if have - int(real["total"] or 0) < need:
+            return 0
+        return 0 if self._note_link(int(expense["id"])) else need
+
+    def _note_link(self, expense_id: int):
+        return self.conn.execute(
+            """
+            SELECT id FROM refund_links
+            WHERE original_tx_id = ? AND status IN ('confirmed', 'partial') AND note = ?
+            """,
+            (expense_id, STATED_REFUND_NOTE),
+        ).fetchone()
+
+    def _same_order_amount(self, refund, rows) -> list[sqlite3.Row]:
+        keys = order_keys(refund)
+        if not keys:
+            return []
+        amount = int(refund["amount_cents"])
+        return [row for row in rows if order_keys(row) & keys and stated_cents(row) == amount]
+
+    def absorptions(self, refund) -> list[tuple[sqlite3.Row, bool]]:
+        """Settled: expenses that already deducted this return via shared order + stated amount."""
+        rows = self.conn.execute(
+            """
+            SELECT * FROM transactions
+            WHERE direction = 'out' AND platform = ? AND ifnull(refund_offset_cents, 0) > 0
+            """,
+            (refund["platform"],),
+        ).fetchall()
+        amount = int(refund["amount_cents"])
+        out = []
+        for row in self._same_order_amount(refund, rows):
+            open_credit = self.unused_credit(row) == amount
+            if open_credit or self._note_link(int(row["id"])):
+                out.append((row, open_credit))
+        return out
+
+    def open_claimants(self, refund) -> list[sqlite3.Row]:
+        """Pending: unconfirmed status cards that claim this return by shared order + amount."""
+        rejected = rejected_originals(self.conn, int(refund["id"]))
+        rows = self.conn.execute(
+            f"""
+            SELECT * FROM transactions
+            WHERE direction = 'out' AND platform = ?
+              AND ifnull(refund_offset_cents, 0) = 0
+              AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
+              AND id NOT IN (SELECT original_tx_id FROM refund_links WHERE status IN {ACTIVE})
+            """,
+            (refund["platform"],),
+        ).fetchall()
+        return self._same_order_amount(refund, keep_originals(rows, rejected))
+
+    def deduct_cents(self, refund, expense: sqlite3.Row, asked: int) -> tuple[int, str]:
+        amount = int(refund["amount_cents"])
+        if amount == self.unused_credit(expense):
+            return 0, STATED_REFUND_NOTE
+        for row, _ in self.absorptions(refund):
+            if int(row["id"]) != int(expense["id"]):
+                return 0, STATED_REFUND_NOTE
+        return asked, ""
+
+    def rematch_target(self, refund) -> sqlite3.Row | None:
+        rejected = rejected_originals(self.conn, int(refund["id"]))
+        opens = [row for row, open_credit in self.absorptions(refund) if open_credit and int(row["id"]) not in rejected]
+        return closest(opens, refund) if opens else None
+
+    def blocks_other_pair(self, refund, paired_id: int) -> bool:
+        owners = self.open_claimants(refund)
+        return bool(owners) and all(int(r["id"]) != paired_id for r in owners)
+
+    def window_returns(
+        self, expense: sqlite3.Row, stated: int, *, shared_order: bool = False, unbound_only: bool = False
+    ) -> list[sqlite3.Row]:
+        """Same-amount returns near this expense; optional shared-order / still-unbound filters."""
+        keys = order_keys(expense) if shared_order else None
+        out = []
+        for row in returns_in_window(self.conn, expense, stated):
+            if keys is not None and not (keys & order_keys(row)):
+                continue
+            if unbound_only and has_active_link(self.conn, int(row["id"])):
+                continue
+            out.append(row)
+        return out
+
+    def returns_already_paired(self, expense: sqlite3.Row, stated: int) -> bool:
+        rows = self.window_returns(expense, stated)
+        return bool(rows) and all(has_active_link(self.conn, int(r["id"])) for r in rows)
+
+
 def match_pending(conn: sqlite3.Connection) -> int:
-    """Insert suspected links. Confirmed and rejected pairs are left alone."""
-    created = 0
-    refunds = conn.execute(
-        """
-        SELECT * FROM transactions
-        WHERE direction = 'in' AND refund_candidate = 1
-        ORDER BY transacted_at, id
-        """
-    ).fetchall()
-    for refund in refunds:
-        if _blocking_link(conn, int(refund["id"])):
+    created, once = 0, Once(conn)
+    for refund in conn.execute(
+        "SELECT * FROM transactions WHERE direction = 'in' AND refund_candidate = 1 ORDER BY transacted_at, id"
+    ):
+        if has_active_link(conn, int(refund["id"])):
             continue
-        found = _find_original(conn, refund)
-        if found is None:
+        found = choose_original(conn, once, refund)
+        if not found:
             continue
         original, method = found
         now = utc_now()
-        cursor = conn.execute(
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO refund_links (
                 original_tx_id, refund_tx_id, status, method, offset_cents, note, created_at, updated_at
@@ -55,121 +182,57 @@ def match_pending(conn: sqlite3.Connection) -> int:
             """,
             (int(original["id"]), int(refund["id"]), method, now, now),
         )
-        if cursor.rowcount:
+        if cur.rowcount:
             created += 1
-        _mark_suspected(conn, int(original["id"]), int(refund["id"]), method, now)
+        mark_pair(conn, int(original["id"]), int(refund["id"]), method, now)
     return created
 
 
 def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
     start, end = month_bounds(month)
-    cases = []
-    links = conn.execute(
+    once, cases = Once(conn), []
+    for link in conn.execute(
         """
-        SELECT link.*, original_tx.transacted_at AS original_at, refund_tx.transacted_at AS refund_at
-        FROM refund_links AS link
-        JOIN transactions AS original_tx ON original_tx.id = link.original_tx_id
-        JOIN transactions AS refund_tx ON refund_tx.id = link.refund_tx_id
+        SELECT link.* FROM refund_links AS link
+        JOIN transactions AS o ON o.id = link.original_tx_id
+        JOIN transactions AS r ON r.id = link.refund_tx_id
         WHERE link.status = 'suspected'
-          AND (
-            (original_tx.transacted_at >= ? AND original_tx.transacted_at < ?)
-            OR (refund_tx.transacted_at >= ? AND refund_tx.transacted_at < ?)
-          )
-        ORDER BY refund_tx.transacted_at, link.id
+          AND ((o.transacted_at >= ? AND o.transacted_at < ?)
+            OR (r.transacted_at >= ? AND r.transacted_at < ?))
+        ORDER BY r.transacted_at, link.id
         """,
         (start, end, start, end),
-    ).fetchall()
-    for link in links:
-        original = conn.execute("SELECT * FROM transactions WHERE id = ?", (link["original_tx_id"],)).fetchone()
-        refund = conn.execute("SELECT * FROM transactions WHERE id = ?", (link["refund_tx_id"],)).fetchone()
+    ):
         cases.append(
-            {
-                "id": int(link["id"]),
-                "kind": "pair",
-                "status": link["status"],
-                "method": link["method"],
-                "method_label": METHOD_LABELS.get(link["method"], link["method"]),
-                "original": _brief(original),
-                "refund": _brief(refund),
-            }
+            card(
+                "pair",
+                link["method"],
+                tx(conn, link["original_tx_id"]),
+                tx(conn, link["refund_tx_id"]),
+                link_id=int(link["id"]),
+                status=link["status"],
+            )
         )
-    unmatched = conn.execute(
-        """
+    inline = inline_cases(conn, once, start, end)
+    shown = ids_on_cards(cases) | ids_on_cards(inline)
+    for row in conn.execute(
+        f"""
         SELECT * FROM transactions
         WHERE direction = 'in' AND refund_candidate = 1
           AND transacted_at >= ? AND transacted_at < ?
-          AND id NOT IN (
-            SELECT refund_tx_id FROM refund_links
-            WHERE status IN ('suspected', 'confirmed', 'partial')
-          )
+          AND id NOT IN (SELECT refund_tx_id FROM refund_links WHERE status IN {ACTIVE})
         ORDER BY transacted_at, id
         """,
         (start, end),
-    ).fetchall()
-    inline_cases = _pending_inline_cases(conn, start, end)
-    already_shown = _return_ids_on_cards(cases) | _return_ids_on_cards(inline_cases)
-    for row in unmatched:
-        if int(row["id"]) in already_shown:
+    ):
+        if int(row["id"]) in shown:
             continue
-        cases.append(
-            {
-                "id": None,
-                "kind": "unmatched",
-                "status": "pending",
-                "method": "",
-                "method_label": "还没有对上原单",
-                "original": None,
-                "refund": _brief(row),
-                **_describe_originals(conn, row),
-            }
-        )
-    cases.extend(inline_cases)
+        item = card("unmatched", "", None, row, link_id=None, status="pending")
+        item["method_label"] = "还没有对上原单"
+        item.update(guess_originals(conn, row))
+        cases.append(item)
+    cases.extend(inline)
     return cases
-
-
-def _pending_inline_cases(conn: sqlite3.Connection, start: str, end: str) -> list[dict]:
-    rejected_originals = {
-        int(row["original_tx_id"])
-        for row in conn.execute(
-            "SELECT original_tx_id FROM refund_links WHERE status = 'rejected'"
-        )
-    }
-    cases = []
-    for row in _inline_refund_rows(conn, start, end):
-        # Rejecting a suggested pair already said this expense is not that refund.
-        if int(row["id"]) in rejected_originals:
-            continue
-        stated = _stated_refund_cents(row)
-        if stated <= 0:
-            continue
-        # The return already has its own pair card. A second status card would deduct it again.
-        if _return_already_on_another_card(conn, row, stated):
-            continue
-        method = "inline_column" if int(row["refunded_amount_cents"] or 0) > 0 else "status_refund"
-        cases.append(
-            {
-                "id": int(row["id"]),
-                "kind": "inline",
-                "status": "pending",
-                "method": method,
-                "method_label": METHOD_LABELS[method],
-                "original": _brief(row),
-                "refund": None,
-                "inline_refund_cents": stated,
-                **_describe_returns(conn, row, stated),
-            }
-        )
-    return cases
-
-
-def _return_ids_on_cards(cases: list[dict]) -> set[int]:
-    ids: set[int] = set()
-    for case in cases:
-        if case.get("refund"):
-            ids.add(int(case["refund"]["id"]))
-        for row in case.get("refund_returns") or []:
-            ids.add(int(row["id"]))
-    return ids
 
 
 def count_cases(conn: sqlite3.Connection, month: str) -> int:
@@ -187,158 +250,71 @@ def open_case_tx_ids(conn: sqlite3.Connection, month: str) -> set[int]:
 
 
 def confirm_full(conn: sqlite3.Connection, link_id: int) -> None:
-    link, original, refund = _load_link(conn, link_id)
-    if link["status"] != "suspected":
-        raise ReviewError("这笔退款已经处理过了。")
-    remaining = _remaining_cents(original)
-    if remaining <= 0:
+    link, original, refund = load_link(conn, link_id)
+    require_suspected(link)
+    left = remaining(original)
+    if left <= 0:
         raise ReviewError("这笔原支出已经全额抵消过了。")
-    if int(refund["amount_cents"]) < remaining:
+    if int(refund["amount_cents"]) < left:
         raise ReviewError("退回的金额小于原支出，请改用部分退款并填写金额。")
-    _apply_offset(conn, link, original, refund, remaining, "confirmed")
+    apply_return(conn, link, original, refund, left, "confirmed")
 
 
 def confirm_partial(conn: sqlite3.Connection, link_id: int, offset_cents: int) -> None:
-    link, original, refund = _load_link(conn, link_id)
-    if link["status"] != "suspected":
-        raise ReviewError("这笔退款已经处理过了。")
+    link, original, refund = load_link(conn, link_id)
+    require_suspected(link)
     if offset_cents <= 0:
         raise ReviewError("部分退款金额要大于 0。")
     if offset_cents > int(refund["amount_cents"]):
         raise ReviewError("部分退款不能超过这笔退回的金额。")
-    existing = int(original["refund_offset_cents"] or 0)
-    remaining = _remaining_cents(original)
-    if remaining <= 0:
+    left = remaining(original)
+    if left <= 0:
         raise ReviewError("这笔原支出已经全额抵消过了。")
-    if offset_cents > remaining:
-        msg = "部分退款不能超过剩余可抵消的支出。" if existing > 0 else "部分退款不能超过原来的支出。"
-        raise ReviewError(msg)
-    if offset_cents == remaining:
-        _apply_offset(conn, link, original, refund, offset_cents, "confirmed")
-        return
-    _apply_offset(conn, link, original, refund, offset_cents, "partial")
+    if offset_cents > left:
+        raise ReviewError(
+            "部分退款不能超过剩余可抵消的支出。"
+            if int(original["refund_offset_cents"] or 0) > 0
+            else "部分退款不能超过原来的支出。"
+        )
+    apply_return(conn, link, original, refund, offset_cents, "confirmed" if offset_cents == left else "partial")
 
 
 def confirm_inline(conn: sqlite3.Connection, tx_id: int) -> None:
-    """Deduct the classic export's 成功退款 column only after the user confirms."""
-    row = _load_inline(conn, tx_id)
-    stated = _stated_refund_cents(row)
-    if _return_already_on_another_card(conn, row, stated):
+    row = load_inline(conn, tx_id)
+    stated = stated_cents(row)
+    if Once(conn).returns_already_paired(row, stated):
         raise ReviewError("这笔退回已经在另一张卡片上，不能再扣一次。")
-    remaining = _remaining_cents(row)
-    if remaining <= 0:
+    left = remaining(row)
+    if left <= 0:
         raise ReviewError("这笔原支出已经全额抵消过了。")
-    offset = min(stated, remaining)
+    offset = min(stated, left)
     status = "confirmed" if offset >= int(row["amount_cents"]) else "partial"
     now = utc_now()
-    conn.execute(
-        """
-        UPDATE transactions
-        SET refund_offset_cents = ?,
-            refund_match_status = ?,
-            refund_candidate = 1,
-            refund_match_method = 'inline_column',
-            updated_at = ?
-        WHERE id = ?
-        """,
-        (int(row["refund_offset_cents"] or 0) + offset, status, now, tx_id),
-    )
-    _bind_order_matched_return(conn, row, stated, status, offset)
+    set_expense_offset(conn, row, int(row["refund_offset_cents"] or 0) + offset, status, "inline_column", now)
+    tie_order_return(conn, row, stated, status, offset, now)
 
 
 def dismiss_inline(conn: sqlite3.Connection, tx_id: int) -> None:
-    """Leave the full expense in spending. The inline refund is not a deduction."""
-    row = _load_inline(conn, tx_id)
-    conn.execute(
-        """
-        UPDATE transactions
-        SET refund_candidate = 0,
-            refund_match_status = 'rejected',
-            refund_match_method = 'inline_column',
-            updated_at = ?
-        WHERE id = ?
-        """,
-        (utc_now(), int(row["id"])),
-    )
-
-
-def _load_inline(conn: sqlite3.Connection, tx_id: int) -> sqlite3.Row:
-    row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
-    if row is None or row["direction"] != "out":
-        raise ReviewError("没有找到这笔带退款金额的支出。")
-    if _stated_refund_cents(row) <= 0:
-        raise ReviewError("这笔账单没有写出成功退款金额。")
-    if row["refund_match_status"] in {"confirmed", "partial", "rejected"} or int(row["refund_offset_cents"] or 0) > 0:
-        raise ReviewError("这笔退款已经处理过了。")
-    return row
-
-
-
-def _stated_refund_cents(row: sqlite3.Row) -> int:
-    """Refund amount written on the expense itself: 成功退款 column, or WeChat status."""
-    stated = int(row["refunded_amount_cents"] or 0)
-    if stated > 0:
-        return stated
-    if row["direction"] != "out":
-        return 0
-    status = row["status"] or ""
-    if "退款" not in status:
-        return 0
-    if "全额退款" in status:
-        return int(row["amount_cents"])
-    matched = re.search(r"已退款\s*[（(]?\s*[¥￥]?\s*(\d+(?:\.\d+)?)", status)
-    if not matched:
-        return 0
-    return int(round(float(matched.group(1)) * 100))
-
-
-def _inline_refund_rows(conn: sqlite3.Connection, start: str, end: str) -> list[sqlite3.Row]:
-    return conn.execute(
-        """
-        SELECT * FROM transactions
-        WHERE direction = 'out'
-          AND (ifnull(refunded_amount_cents, 0) > 0 OR status LIKE '%退款%')
-          AND ifnull(refund_offset_cents, 0) = 0
-          AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
-          AND transacted_at >= ? AND transacted_at < ?
-          AND id NOT IN (
-            SELECT original_tx_id FROM refund_links
-            WHERE status IN ('suspected', 'confirmed', 'partial')
-          )
-        ORDER BY transacted_at, id
-        """,
-        (start, end),
-    ).fetchall()
+    row = load_inline(conn, tx_id)
+    mark_rejected(conn, int(row["id"]), utc_now(), drop_candidate=True, clear_match=False, method="inline_column")
 
 
 def dismiss_unmatched(conn: sqlite3.Connection, tx_id: int) -> None:
-    row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    row = tx(conn, tx_id)
     if row is None:
         raise ReviewError("没有找到这笔退款流水。")
     if row["direction"] != "in" or not row["refund_candidate"]:
         raise ReviewError("这笔流水当前不在退款待审核队列里。")
-    if _blocking_link(conn, tx_id):
+    if has_active_link(conn, tx_id):
         raise ReviewError("这笔退款已经有配对记录，请先处理对应卡片。")
-    conn.execute(
-        """
-        UPDATE transactions
-        SET refund_candidate = 0, refund_match_status = 'rejected',
-            refund_match_tx_id = NULL, updated_at = ?
-        WHERE id = ?
-        """,
-        (utc_now(), tx_id),
-    )
+    mark_rejected(conn, tx_id, utc_now(), drop_candidate=True)
 
 
 def reject_link(conn: sqlite3.Connection, link_id: int) -> None:
-    link, original, refund = _load_link(conn, link_id)
-    if link["status"] != "suspected":
-        raise ReviewError("这笔退款已经处理过了。")
+    link, original, refund = load_link(conn, link_id)
+    require_suspected(link)
     now = utc_now()
-    conn.execute(
-        "UPDATE refund_links SET status = 'rejected', updated_at = ? WHERE id = ?",
-        (now, link_id),
-    )
+    conn.execute("UPDATE refund_links SET status = 'rejected', updated_at = ? WHERE id = ?", (now, link_id))
     for tx_id in (int(original["id"]), int(refund["id"])):
         still = conn.execute(
             """
@@ -348,393 +324,84 @@ def reject_link(conn: sqlite3.Connection, link_id: int) -> None:
             (link_id, tx_id, tx_id),
         ).fetchone()
         if still is None:
-            conn.execute(
-                """
-                UPDATE transactions
-                SET refund_match_status = 'rejected', refund_match_tx_id = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (now, tx_id),
-            )
+            mark_rejected(conn, tx_id, now)
 
 
-def _apply_offset(conn, link, original, refund, offset_cents: int, status: str) -> None:
-    now = utc_now()
-    already = int(original["refund_offset_cents"] or 0)
-    additional = offset_cents
-    note = ""
-    # The expense text and the later return can be the same refund. Deduct it once.
-    if int(refund["amount_cents"]) == _stated_refund_credit(conn, original):
-        additional = 0
-        note = STATED_REFUND_NOTE
-    elif _order_matched_status_already_deducted(conn, refund, original):
-        additional = 0
-        note = STATED_REFUND_NOTE
-    total_offset = min(int(original["amount_cents"]), already + additional)
-    conn.execute(
-        """
-        UPDATE refund_links
-        SET status = ?, offset_cents = ?, note = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (status, offset_cents, note, now, int(link["id"])),
-    )
-    conn.execute(
-        """
-        UPDATE transactions
-        SET refund_match_status = ?, refund_match_tx_id = ?, refund_offset_cents = ?,
-            refund_match_method = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (status, int(refund["id"]), total_offset, link["method"], now, int(original["id"])),
-    )
-    conn.execute(
-        """
-        UPDATE transactions
-        SET refund_match_status = ?, refund_match_tx_id = ?, refund_candidate = 1,
-            refund_match_method = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (status, int(original["id"]), link["method"], now, int(refund["id"])),
-    )
+def month_bounds(month: str) -> tuple[str, str]:
+    year, mon = (int(p) for p in month.split("-"))
+    start = f"{year:04d}-{mon:02d}-01 00:00:00"
+    end = f"{year + 1:04d}-01-01 00:00:00" if mon == 12 else f"{year:04d}-{mon + 1:02d}-01 00:00:00"
+    return start, end
 
 
-def _remaining_cents(original: sqlite3.Row) -> int:
-    return max(0, int(original["amount_cents"]) - int(original["refund_offset_cents"] or 0))
-
-
-def _stated_refund_credit(conn: sqlite3.Connection, original: sqlite3.Row) -> int:
-    """Refund already deducted from the expense's own text, and not yet tied to a return.
-
-    Pair offsets are stored on refund_links. Anything left over was confirmed from the
-    status line or the 成功退款 column. A later return of that same amount is not a second refund.
-    """
-    stated = _stated_refund_cents(original)
-    if stated <= 0:
-        return 0
-    already = int(original["refund_offset_cents"] or 0)
-    if already < stated:
-        return 0
-    linked = conn.execute(
-        """
-        SELECT COALESCE(SUM(offset_cents), 0) AS total
-        FROM refund_links
-        WHERE original_tx_id = ?
-          AND status IN ('confirmed', 'partial')
-          AND note != ?
-        """,
-        (int(original["id"]), STATED_REFUND_NOTE),
-    ).fetchone()
-    credit = already - int(linked["total"] or 0)
-    if credit < stated:
-        return 0
-    consumed = conn.execute(
-        """
-        SELECT id FROM refund_links
-        WHERE original_tx_id = ? AND status IN ('confirmed', 'partial') AND note = ?
-        """,
-        (int(original["id"]), STATED_REFUND_NOTE),
-    ).fetchone()
-    if consumed is not None:
-        return 0
-    return stated
-
-
-def _load_link(conn, link_id: int):
-    link = conn.execute("SELECT * FROM refund_links WHERE id = ?", (link_id,)).fetchone()
-    if link is None:
-        raise ReviewError("没有找到这条待确认的退款。")
-    original = conn.execute("SELECT * FROM transactions WHERE id = ?", (link["original_tx_id"],)).fetchone()
-    refund = conn.execute("SELECT * FROM transactions WHERE id = ?", (link["refund_tx_id"],)).fetchone()
-    return link, original, refund
-
-
-def _blocking_link(conn, refund_id: int) -> bool:
-    row = conn.execute(
-        """
-        SELECT id FROM refund_links
-        WHERE refund_tx_id = ? AND status IN ('suspected', 'confirmed', 'partial')
-        """,
-        (refund_id,),
-    ).fetchone()
-    return row is not None
-
-
-def _rejected_originals(conn, refund_id: int) -> set[int]:
-    rows = conn.execute(
-        "SELECT original_tx_id FROM refund_links WHERE refund_tx_id = ? AND status = 'rejected'",
-        (refund_id,),
-    ).fetchall()
-    return {int(row["original_tx_id"]) for row in rows}
-
-
-def _find_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
-    found = _pair_original(conn, refund)
-    if found is not None and _open_status_card_claims_return(conn, refund, int(found[0]["id"])):
-        # A still-open status refund already matches this return by order number.
-        # Pairing it to a different expense would open a second confirmable card.
+def choose_original(conn, once: Once, refund) -> tuple[sqlite3.Row, str] | None:
+    found = suggest_original(conn, refund)
+    if found and once.blocks_other_pair(refund, int(found[0]["id"])):
         return None
-    covered = _order_status_already_covered(conn, refund)
-    if covered is None or found is None or int(found[0]["id"]) == int(covered["id"]):
+    owner = once.rematch_target(refund)
+    if owner is None or found is None or int(found[0]["id"]) == int(owner["id"]):
         return found
-    # The stated refund was confirmed before this return arrived. Link the return to
-    # that expense, where the existing credit keeps the second confirmation from deducting.
-    if _remaining_cents(covered) > 0:
-        return covered, _order_link_method(covered, refund)
-    return None
+    return (owner, link_method(owner, refund)) if remaining(owner) > 0 else None
 
 
-def _pair_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
-    rejected = _rejected_originals(conn, int(refund["id"]))
-    merchant_order = (refund["merchant_order_id"] or "").strip()
-    order_id = (refund["order_id"] or "").strip()
-    if merchant_order:
-        rows = _eligible_originals(
-            conn.execute(
-                """
-                SELECT * FROM transactions
-                WHERE id != ? AND platform = ? AND direction = 'out' AND merchant_order_id = ?
-                  AND refund_match_status != 'confirmed'
-                """,
-                (refund["id"], refund["platform"], merchant_order),
-            ).fetchall(),
-            rejected,
-        )
+def suggest_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
+    rejected = rejected_originals(conn, int(refund["id"]))
+    mo, oid = (refund["merchant_order_id"] or "").strip(), (refund["order_id"] or "").strip()
+    if mo:
+        rows = outs(conn, refund, rejected, "merchant_order_id = ?", (mo,))
         if rows:
-            return _closest(rows, refund), "merchant_order"
-    if order_id:
-        rows = _eligible_originals(
-            conn.execute(
-                """
-                SELECT * FROM transactions
-                WHERE id != ? AND platform = ? AND direction = 'out'
-                  AND (order_id = ? OR merchant_order_id = ?)
-                  AND refund_match_status != 'confirmed'
-                """,
-                (refund["id"], refund["platform"], order_id, order_id),
-            ).fetchall(),
-            rejected,
-        )
+            return closest(rows, refund), "merchant_order"
+    if oid:
+        rows = outs(conn, refund, rejected, "(order_id = ? OR merchant_order_id = ?)", (oid, oid))
         if rows:
-            return _closest(rows, refund), "order_id"
+            return closest(rows, refund), "order_id"
     merchant = normalize_merchant(refund["merchant"])
     if not merchant:
         return None
-    when = _parse_time(refund["transacted_at"])
+    when = parse_time(refund["transacted_at"])
     low = (when - WINDOW).strftime("%Y-%m-%d %H:%M:%S")
     high = (when + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    candidates = _eligible_originals(
-        conn.execute(
-            """
-            SELECT * FROM transactions
-            WHERE id != ? AND platform = ? AND direction = 'out'
-              AND amount_cents = ?
-              AND transacted_at >= ? AND transacted_at <= ?
-              AND refund_match_status != 'confirmed'
-            """,
-            (refund["id"], refund["platform"], refund["amount_cents"], low, high),
-        ).fetchall(),
-        rejected,
-    )
-    rows = [row for row in candidates if normalize_merchant(row["merchant"]) == merchant]
-    if rows:
-        return _closest(rows, refund), "merchant_amount_window"
-    earlier = _earlier_same_merchant_amount(conn, refund, merchant, low, rejected)
-    if len(earlier) == 1:
-        return earlier[0], "merchant_amount_earlier"
-    return None
-
-
-
-def _earlier_same_merchant_amount(conn, refund, merchant: str, recent_start: str, rejected: set[int]):
-    """Only after the 45-day search finds nothing: same merchant and amount, earlier than that window."""
-    rows = _eligible_originals(
-        conn.execute(
-            """
-            SELECT * FROM transactions
-            WHERE id != ? AND platform = ? AND direction = 'out'
-              AND amount_cents = ?
-              AND transacted_at < ?
-              AND refund_match_status != 'confirmed'
-            """,
-            (refund["id"], refund["platform"], refund["amount_cents"], recent_start),
-        ).fetchall(),
-        rejected,
-    )
-    return [
+    near = [
         row
-        for row in rows
+        for row in outs(
+            conn,
+            refund,
+            rejected,
+            "amount_cents = ? AND transacted_at >= ? AND transacted_at <= ?",
+            (refund["amount_cents"], low, high),
+        )
         if normalize_merchant(row["merchant"]) == merchant
-        and row["transacted_at"] <= refund["transacted_at"]
     ]
+    if near:
+        return closest(near, refund), "merchant_amount_window"
+    earlier = earlier_unique(conn, refund, merchant, low, rejected)
+    return (earlier[0], "merchant_amount_earlier") if len(earlier) == 1 else None
 
 
-def _eligible_originals(rows, rejected: set[int]):
-    return [
-        row
-        for row in rows
-        if int(row["id"]) not in rejected
-        and not is_failed_status(row["status"])
-        and _remaining_cents(row) > 0
-    ]
-
-
-def _closest(rows, refund):
-    target = _parse_time(refund["transacted_at"])
-    return min(rows, key=lambda row: abs((_parse_time(row["transacted_at"]) - target).total_seconds()))
-
-
-def _mark_suspected(conn, original_id: int, refund_id: int, method: str, now: str) -> None:
+def apply_return(conn, link, original, refund, offset_cents: int, status: str) -> None:
+    now = utc_now()
+    add, note = Once(conn).deduct_cents(refund, original, offset_cents)
+    total = min(int(original["amount_cents"]), int(original["refund_offset_cents"] or 0) + add)
     conn.execute(
-        """
-        UPDATE transactions
-        SET refund_candidate = 1, refund_match_status = 'suspected',
-            refund_match_tx_id = ?, refund_match_method = ?, updated_at = ?
-        WHERE id = ? AND refund_match_status NOT IN ('confirmed', 'partial')
-        """,
-        (refund_id, method, now, original_id),
+        "UPDATE refund_links SET status = ?, offset_cents = ?, note = ?, updated_at = ? WHERE id = ?",
+        (status, offset_cents, note, now, int(link["id"])),
     )
-    conn.execute(
-        """
-        UPDATE transactions
-        SET refund_candidate = 1, refund_match_status = 'suspected',
-            refund_match_tx_id = ?, refund_match_method = ?, updated_at = ?
-        WHERE id = ? AND refund_match_status NOT IN ('confirmed', 'partial')
-        """,
-        (original_id, method, now, refund_id),
-    )
+    set_expense_offset(conn, original, total, status, link["method"], now, match_id=int(refund["id"]))
+    set_return_side(conn, refund, original, status, link["method"], now)
 
 
-
-def _looks_like_refund_in(row: sqlite3.Row) -> bool:
-    if row["direction"] != "in":
-        return False
-    blob = " ".join(
-        str(row[key] or "")
-        for key in ("status", "tx_type", "description", "merchant")
-    )
-    return "退款" in blob
-
-
-def _merchant_related(left: str | None, right: str | None) -> bool:
-    a = normalize_merchant(left)
-    b = normalize_merchant(right)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
-    return len(shorter) >= 2 and shorter in longer
-
-
-def _order_keys(row: sqlite3.Row) -> set[str]:
-    keys = set()
-    for key in ("order_id", "merchant_order_id"):
-        value = (row[key] or "").strip()
-        if value:
-            keys.add(value)
-    return keys
-
-
-def _incoming_refunds(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    rows = conn.execute(
-        """
-        SELECT * FROM transactions
-        WHERE direction = 'in'
-        ORDER BY transacted_at, id
-        """
-    ).fetchall()
-    return [row for row in rows if _looks_like_refund_in(row)]
-
-
-def _linked_refund_ids(conn: sqlite3.Connection) -> set[int]:
-    """Returns already shown on a pair card, or already confirmed. Don't list them again."""
-    rows = conn.execute(
-        """
-        SELECT refund_tx_id FROM refund_links
-        WHERE status IN ('suspected', 'confirmed', 'partial')
-        """
-    ).fetchall()
-    return {int(row["refund_tx_id"]) for row in rows}
-
-
-def _same_amount_returns(conn: sqlite3.Connection, original: sqlite3.Row, stated: int) -> list[sqlite3.Row]:
-    """Incoming refund rows in the match window whose amount equals the stated refund."""
-    start = _parse_time(original["transacted_at"])
-    end = start + WINDOW
-    found = []
-    for row in _incoming_refunds(conn):
-        if row["platform"] != original["platform"]:
-            continue
-        when = _parse_time(row["transacted_at"])
-        if when < start or when > end:
-            continue
-        if int(row["amount_cents"]) != stated:
-            continue
-        found.append(row)
-    return found
-
-
-def _return_already_on_another_card(conn: sqlite3.Connection, original: sqlite3.Row, stated: int) -> bool:
-    """True when every return this status line would claim already has a pair card."""
-    rows = _same_amount_returns(conn, original, stated)
-    if not rows:
-        return False
-    return all(_blocking_link(conn, int(row["id"])) for row in rows)
-
-
-def _open_status_card_claims_return(conn, refund, paired_original_id: int) -> bool:
-    """An unresolved status refund shares this return's order number, and the pair does not."""
-    keys = _order_keys(refund)
-    if not keys:
-        return False
-    rejected = _rejected_originals(conn, int(refund["id"]))
-    rows = conn.execute(
-        """
-        SELECT * FROM transactions
-        WHERE direction = 'out' AND platform = ?
-          AND ifnull(refund_offset_cents, 0) = 0
-          AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
-          AND id NOT IN (
-            SELECT original_tx_id FROM refund_links
-            WHERE status IN ('suspected', 'confirmed', 'partial')
-          )
-        """,
-        (refund["platform"],),
-    ).fetchall()
-    owners = [
-        row
-        for row in _eligible_originals(rows, rejected)
-        if _order_keys(row) & keys and _stated_refund_cents(row) == int(refund["amount_cents"])
-    ]
-    if not owners:
-        return False
-    return all(int(row["id"]) != paired_original_id for row in owners)
-
-
-def _bind_order_matched_return(conn, original: sqlite3.Row, stated: int, status: str, deducted: int) -> None:
-    """Remember the one return whose order number matches a status refund just confirmed.
-
-    Without this link, the same return can later pair to a different expense and be deducted again.
-    """
-    matches = [
-        row
-        for row in _same_amount_returns(conn, original, stated)
-        if _order_keys(original) & _order_keys(row) and not _blocking_link(conn, int(row["id"]))
-    ]
+def tie_order_return(conn, original: sqlite3.Row, stated: int, status: str, deducted: int, now: str) -> None:
+    """After status confirm: bind the one already-imported same-order return (covers note, no second deduct)."""
+    matches = Once(conn).window_returns(original, stated, shared_order=True, unbound_only=True)
     if len(matches) != 1:
         return
     refund = matches[0]
-    existing = conn.execute(
+    if conn.execute(
         "SELECT id FROM refund_links WHERE original_tx_id = ? AND refund_tx_id = ?",
         (int(original["id"]), int(refund["id"])),
-    ).fetchone()
-    if existing is not None:
+    ).fetchone():
         return
-    now = utc_now()
-    overlap = _order_keys(original) & _order_keys(refund)
-    merchant_order = (original["merchant_order_id"] or "").strip()
-    method = "merchant_order" if merchant_order and merchant_order in overlap else "order_id"
+    method = link_method(original, refund)
     conn.execute(
         """
         INSERT INTO refund_links (
@@ -743,256 +410,163 @@ def _bind_order_matched_return(conn, original: sqlite3.Row, stated: int, status:
         """,
         (int(original["id"]), int(refund["id"]), status, method, deducted, STATED_REFUND_NOTE, now, now),
     )
+    set_return_side(conn, refund, original, status, method, now)
     conn.execute(
-        """
-        UPDATE transactions
-        SET refund_match_status = ?, refund_match_tx_id = ?, refund_candidate = 1,
-            refund_match_method = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (status, int(original["id"]), method, now, int(refund["id"])),
-    )
-    conn.execute(
-        """
-        UPDATE transactions
-        SET refund_match_tx_id = ?, updated_at = ?
-        WHERE id = ?
-        """,
+        "UPDATE transactions SET refund_match_tx_id = ?, updated_at = ? WHERE id = ?",
         (int(refund["id"]), now, int(original["id"])),
     )
 
 
-def _order_link_method(original: sqlite3.Row, refund) -> str:
-    overlap = _order_keys(original) & _order_keys(refund)
-    merchant_order = (original["merchant_order_id"] or "").strip()
-    if merchant_order and merchant_order in overlap:
-        return "merchant_order"
-    return "order_id"
-
-
-def _order_status_already_covered(conn, refund) -> sqlite3.Row | None:
-    """Expense whose order-matched status refund of this amount is already deducted, and not yet tied to a return."""
-    keys = _order_keys(refund)
-    if not keys:
-        return None
-    amount = int(refund["amount_cents"])
-    rejected = _rejected_originals(conn, int(refund["id"]))
-    rows = conn.execute(
-        """
-        SELECT * FROM transactions
-        WHERE direction = 'out' AND platform = ?
-          AND ifnull(refund_offset_cents, 0) > 0
-        """,
-        (refund["platform"],),
-    ).fetchall()
-    covered = [
-        row
-        for row in rows
-        if int(row["id"]) not in rejected
-        and _order_keys(row) & keys
-        and _stated_refund_cents(row) == amount
-        and _stated_refund_credit(conn, row) == amount
-    ]
-    if not covered:
-        return None
-    return _closest(covered, refund)
-
-
-def _order_matched_status_already_deducted(conn, refund, original) -> bool:
-    """A different expense already deducted this order-matched status refund."""
-    keys = _order_keys(refund)
-    if not keys:
-        return False
-    amount = int(refund["amount_cents"])
-    rows = conn.execute(
-        """
-        SELECT * FROM transactions
-        WHERE direction = 'out' AND platform = ? AND id != ?
-          AND ifnull(refund_offset_cents, 0) > 0
-        """,
-        (refund["platform"], int(original["id"])),
-    ).fetchall()
-    for row in rows:
-        if not (_order_keys(row) & keys) or _stated_refund_cents(row) != amount:
-            continue
-        if _stated_refund_credit(conn, row) == amount:
-            return True
-        taken = conn.execute(
-            """
-            SELECT id FROM refund_links
-            WHERE original_tx_id = ? AND status IN ('confirmed', 'partial') AND note = ?
-            """,
-            (int(row["id"]), STATED_REFUND_NOTE),
-        ).fetchone()
-        if taken is not None:
-            return True
-    return False
-
-
-def _describe_returns(conn: sqlite3.Connection, original: sqlite3.Row, stated: int) -> dict:
-    """Find the incoming refund rows that may have returned this expense."""
-    start = _parse_time(original["transacted_at"])
-    end = start + WINDOW
-    linked = _linked_refund_ids(conn)
-    order_hits = []
-    merchant_hits = []
-    amount_hits = []
-    for row in _incoming_refunds(conn):
-        if int(row["id"]) in linked:
-            continue
-        if row["platform"] != original["platform"]:
-            continue
-        when = _parse_time(row["transacted_at"])
-        if when < start or when > end:
-            continue
-        if int(row["amount_cents"]) != stated:
-            continue
-        if _order_keys(original) & _order_keys(row):
-            order_hits.append(row)
-        elif _merchant_related(original["merchant"], row["merchant"]):
-            merchant_hits.append(row)
-        else:
-            amount_hits.append(row)
-
-    if len(order_hits) == 1:
-        return {
-            "refund_returns": [_brief(order_hits[0])],
-            "refund_return_note": "订单号对上了这笔退回。",
-            "refund_return_unclear": False,
-        }
-    if len(order_hits) > 1:
-        return {
-            "refund_returns": [_brief(row) for row in order_hits],
-            "refund_return_note": "分不清是哪一笔退回：有多笔订单号能对上。",
-            "refund_return_unclear": True,
-        }
-
-    related = merchant_hits
-    if len(related) == 1:
-        rivals = _competing_originals(conn, original, related[0], stated)
-        if rivals:
-            return {
-                "refund_returns": [_brief(related[0])],
-                "refund_return_note": "分不清是哪一笔退回：这笔退回也可能对应别的原支出。",
-                "refund_return_unclear": True,
-            }
-        return {
-            "refund_returns": [_brief(related[0])],
-            "refund_return_note": "账单未标注对应关系，这是按商户和金额推测的。",
-            "refund_return_unclear": False,
-        }
-    if len(related) > 1:
-        return {
-            "refund_returns": [_brief(row) for row in related],
-            "refund_return_note": "分不清是哪一笔退回：同一商户有多笔金额相同的退回。",
-            "refund_return_unclear": True,
-        }
-    if amount_hits:
-        return {
-            "refund_returns": [_brief(row) for row in amount_hits],
-            "refund_return_note": "分不清是哪一笔退回：只找到金额相同、商户对不上的退回。",
-            "refund_return_unclear": True,
-        }
-    return {
-        "refund_returns": [],
-        "refund_return_note": "没有找到单独的退回流水。退款只写在原支出的账单状态里。",
-        "refund_return_unclear": True,
+def inline_cases(conn, once: Once, start: str, end: str) -> list[dict]:
+    rejected = {
+        int(r["original_tx_id"])
+        for r in conn.execute("SELECT original_tx_id FROM refund_links WHERE status = 'rejected'")
     }
-
-
-def _competing_originals(conn, original, refund, stated: int) -> list[sqlite3.Row]:
-    rows = conn.execute(
-        """
+    out = []
+    for row in conn.execute(
+        f"""
         SELECT * FROM transactions
-        WHERE direction = 'out' AND platform = ? AND id != ?
-          AND transacted_at <= ?
+        WHERE direction = 'out'
+          AND (ifnull(refunded_amount_cents, 0) > 0 OR status LIKE '%退款%')
+          AND ifnull(refund_offset_cents, 0) = 0
+          AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
+          AND transacted_at >= ? AND transacted_at < ?
+          AND id NOT IN (SELECT original_tx_id FROM refund_links WHERE status IN {ACTIVE})
+        ORDER BY transacted_at, id
         """,
-        (original["platform"], int(original["id"]), refund["transacted_at"]),
-    ).fetchall()
-    rivals = []
-    for row in rows:
-        if not _merchant_related(row["merchant"], refund["merchant"]):
+        (start, end),
+    ):
+        if int(row["id"]) in rejected:
             continue
-        if _stated_refund_cents(row) == stated or int(row["amount_cents"]) == stated:
-            if row["refund_match_status"] in {"confirmed", "partial"}:
-                continue
-            rivals.append(row)
-    return rivals
+        stated = stated_cents(row)
+        if stated <= 0 or once.returns_already_paired(row, stated):
+            continue
+        method = "inline_column" if int(row["refunded_amount_cents"] or 0) > 0 else "status_refund"
+        item = card("inline", method, row, None, link_id=int(row["id"]), status="pending")
+        item["inline_refund_cents"] = stated
+        item.update(guess_returns(conn, row, stated))
+        out.append(item)
+    return out
 
 
-def _describe_originals(conn: sqlite3.Connection, refund: sqlite3.Row) -> dict:
-    """For a refund that has no paired original, list possible original expenses."""
-    when = _parse_time(refund["transacted_at"])
+def guess_returns(conn, original: sqlite3.Row, stated: int) -> dict:
+    start = parse_time(original["transacted_at"])
+    end, linked = start + WINDOW, linked_refund_ids(conn)
+    by_order, by_merchant, by_amount = [], [], []
+    for row in income_refunds(conn):
+        if int(row["id"]) in linked or row["platform"] != original["platform"]:
+            continue
+        when = parse_time(row["transacted_at"])
+        if when < start or when > end or int(row["amount_cents"]) != stated:
+            continue
+        if order_keys(original) & order_keys(row):
+            by_order.append(row)
+        elif merchants_close(original["merchant"], row["merchant"]):
+            by_merchant.append(row)
+        else:
+            by_amount.append(row)
+    hit = pick(by_order, "订单号对上了这笔退回。", "分不清是哪一笔退回：有多笔订单号能对上。", "refund")
+    if hit:
+        return hit
+    if len(by_merchant) == 1:
+        unclear = bool(rival_originals(conn, original, by_merchant[0], stated))
+        return note_returns(
+            [by_merchant[0]],
+            "分不清是哪一笔退回：这笔退回也可能对应别的原支出。"
+            if unclear
+            else "账单未标注对应关系，这是按商户和金额推测的。",
+            unclear,
+        )
+    if len(by_merchant) > 1:
+        return note_returns(by_merchant, "分不清是哪一笔退回：同一商户有多笔金额相同的退回。", True)
+    if by_amount:
+        return note_returns(by_amount, "分不清是哪一笔退回：只找到金额相同、商户对不上的退回。", True)
+    return note_returns([], "没有找到单独的退回流水。退款只写在原支出的账单状态里。", True)
+
+
+def guess_originals(conn, refund: sqlite3.Row) -> dict:
+    when = parse_time(refund["transacted_at"])
     low = (when - WINDOW).strftime("%Y-%m-%d %H:%M:%S")
-    rejected = _rejected_originals(conn, int(refund["id"]))
-    rows = conn.execute(
+    rejected = rejected_originals(conn, int(refund["id"]))
+    by_order, by_merchant = [], []
+    for row in conn.execute(
         """
         SELECT * FROM transactions
-        WHERE direction = 'out' AND platform = ?
-          AND transacted_at >= ? AND transacted_at <= ?
+        WHERE direction = 'out' AND platform = ? AND transacted_at >= ? AND transacted_at <= ?
         """,
         (refund["platform"], low, refund["transacted_at"]),
-    ).fetchall()
-    order_hits = []
-    merchant_hits = []
-    for row in rows:
+    ):
         if int(row["id"]) in rejected or is_failed_status(row["status"]):
             continue
-        if _order_keys(row) & _order_keys(refund):
-            order_hits.append(row)
-        elif _merchant_related(row["merchant"], refund["merchant"]) and (
-            int(row["amount_cents"]) == int(refund["amount_cents"])
-            or _stated_refund_cents(row) == int(refund["amount_cents"])
+        if order_keys(row) & order_keys(refund):
+            by_order.append(row)
+        elif merchants_close(row["merchant"], refund["merchant"]) and (
+            int(row["amount_cents"]) == int(refund["amount_cents"]) or stated_cents(row) == int(refund["amount_cents"])
         ):
-            merchant_hits.append(row)
-    if len(order_hits) == 1:
-        return {
-            "original_candidates": [_brief(order_hits[0])],
-            "original_note": "订单号对上了这笔原支出。",
-            "original_unclear": False,
-        }
-    if len(order_hits) > 1:
-        return {
-            "original_candidates": [_brief(row) for row in order_hits],
-            "original_note": "分不清是哪一笔原支出：有多笔订单号能对上。",
-            "original_unclear": True,
-        }
-    if len(merchant_hits) == 1:
-        return {
-            "original_candidates": [_brief(merchant_hits[0])],
-            "original_note": "账单未标注对应关系，这是按商户和金额推测的。",
-            "original_unclear": False,
-        }
-    if len(merchant_hits) > 1:
-        return {
-            "original_candidates": [_brief(row) for row in merchant_hits],
-            "original_note": "分不清是哪一笔原支出：同一商户有多笔金额接近的支出。",
-            "original_unclear": True,
-        }
+            by_merchant.append(row)
+    for rows, one, many in (
+        (by_order, "订单号对上了这笔原支出。", "分不清是哪一笔原支出：有多笔订单号能对上。"),
+        (by_merchant, "账单未标注对应关系，这是按商户和金额推测的。", "分不清是哪一笔原支出：同一商户有多笔金额接近的支出。"),
+    ):
+        hit = pick(rows, one, many, "original")
+        if hit:
+            return hit
     merchant = normalize_merchant(refund["merchant"])
-    earlier = []
-    if merchant:
-        earlier = _earlier_same_merchant_amount(conn, refund, merchant, low, rejected)
-    if len(earlier) == 1:
-        return {
-            "original_candidates": [_brief(earlier[0])],
-            "original_note": "账单未标注对应关系，这是按商户和金额推测的。原支出在 45 天以前。",
-            "original_unclear": False,
-        }
-    if len(earlier) > 1:
-        return {
-            "original_candidates": [_brief(row) for row in earlier],
-            "original_note": "分不清是哪一笔原支出：45 天以前有多笔同商户、同金额的付款。",
-            "original_unclear": True,
-        }
+    earlier = earlier_unique(conn, refund, merchant, low, rejected) if merchant else []
+    hit = pick(
+        earlier,
+        "账单未标注对应关系，这是按商户和金额推测的。原支出在 45 天以前。",
+        "分不清是哪一笔原支出：45 天以前有多笔同商户、同金额的付款。",
+        "original",
+    )
+    return hit or note_originals([], "分不清原支出是哪一笔：没有找到能对上的付款。", True)
+
+
+def pick(rows, one: str, many: str, kind: str) -> dict | None:
+    if len(rows) == 1:
+        return note_returns([rows[0]], one, False) if kind == "refund" else note_originals([rows[0]], one, False)
+    if len(rows) > 1:
+        return note_returns(rows, many, True) if kind == "refund" else note_originals(rows, many, True)
+    return None
+
+
+def note_returns(rows, text: str, unclear: bool) -> dict:
+    return {"refund_returns": [brief(r) for r in rows], "refund_return_note": text, "refund_return_unclear": unclear}
+
+
+def note_originals(rows, text: str, unclear: bool) -> dict:
+    return {"original_candidates": [brief(r) for r in rows], "original_note": text, "original_unclear": unclear}
+
+
+def rival_originals(conn, original, refund, stated: int) -> list[sqlite3.Row]:
+    return [
+        row
+        for row in conn.execute(
+            """
+            SELECT * FROM transactions
+            WHERE direction = 'out' AND platform = ? AND id != ? AND transacted_at <= ?
+            """,
+            (original["platform"], int(original["id"]), refund["transacted_at"]),
+        )
+        if merchants_close(row["merchant"], refund["merchant"])
+        and (stated_cents(row) == stated or int(row["amount_cents"]) == stated)
+        and row["refund_match_status"] not in {"confirmed", "partial"}
+    ]
+
+
+def card(kind: str, method: str, original, refund, *, link_id, status: str) -> dict:
     return {
-        "original_candidates": [],
-        "original_note": "分不清原支出是哪一笔：没有找到能对上的付款。",
-        "original_unclear": True,
+        "id": link_id,
+        "kind": kind,
+        "status": status,
+        "method": method,
+        "method_label": METHOD_LABELS.get(method, method),
+        "original": brief(original),
+        "refund": brief(refund),
     }
 
 
-def _brief(row: sqlite3.Row | None) -> dict | None:
+def brief(row: sqlite3.Row | None) -> dict | None:
     if row is None:
         return None
     return {
@@ -1004,7 +578,7 @@ def _brief(row: sqlite3.Row | None) -> dict | None:
         "description": row["description"],
         "amount_cents": int(row["amount_cents"]),
         "refund_offset_cents": int(row["refund_offset_cents"] or 0),
-        "remaining_cents": max(0, int(row["amount_cents"]) - int(row["refund_offset_cents"] or 0)),
+        "remaining_cents": remaining(row),
         "direction": row["direction"],
         "order_id": row["order_id"],
         "merchant_order_id": row["merchant_order_id"],
@@ -1012,15 +586,191 @@ def _brief(row: sqlite3.Row | None) -> dict | None:
     }
 
 
-def _parse_time(value: str) -> datetime:
+def tx(conn, tx_id: int):
+    return conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+
+
+def require_suspected(link) -> None:
+    if link["status"] != "suspected":
+        raise ReviewError("这笔退款已经处理过了。")
+
+
+def load_inline(conn, tx_id: int) -> sqlite3.Row:
+    row = tx(conn, tx_id)
+    if row is None or row["direction"] != "out":
+        raise ReviewError("没有找到这笔带退款金额的支出。")
+    if stated_cents(row) <= 0:
+        raise ReviewError("这笔账单没有写出成功退款金额。")
+    if row["refund_match_status"] in {"confirmed", "partial", "rejected"} or int(row["refund_offset_cents"] or 0) > 0:
+        raise ReviewError("这笔退款已经处理过了。")
+    return row
+
+
+def load_link(conn, link_id: int):
+    link = conn.execute("SELECT * FROM refund_links WHERE id = ?", (link_id,)).fetchone()
+    if link is None:
+        raise ReviewError("没有找到这条待确认的退款。")
+    return link, tx(conn, link["original_tx_id"]), tx(conn, link["refund_tx_id"])
+
+
+def has_active_link(conn, refund_id: int) -> bool:
+    return (
+        conn.execute(
+            f"SELECT id FROM refund_links WHERE refund_tx_id = ? AND status IN {ACTIVE}",
+            (refund_id,),
+        ).fetchone()
+        is not None
+    )
+
+
+def rejected_originals(conn, refund_id: int) -> set[int]:
+    return {
+        int(r["original_tx_id"])
+        for r in conn.execute(
+            "SELECT original_tx_id FROM refund_links WHERE refund_tx_id = ? AND status = 'rejected'",
+            (refund_id,),
+        )
+    }
+
+
+def outs(conn, refund, rejected: set[int], extra_sql: str, extra_args: tuple):
+    rows = conn.execute(
+        f"""
+        SELECT * FROM transactions
+        WHERE id != ? AND platform = ? AND direction = 'out'
+          AND refund_match_status != 'confirmed' AND {extra_sql}
+        """,
+        (refund["id"], refund["platform"], *extra_args),
+    ).fetchall()
+    return keep_originals(rows, rejected)
+
+
+def earlier_unique(conn, refund, merchant: str, recent_start: str, rejected: set[int]):
+    rows = outs(conn, refund, rejected, "amount_cents = ? AND transacted_at < ?", (refund["amount_cents"], recent_start))
+    return [
+        row
+        for row in rows
+        if normalize_merchant(row["merchant"]) == merchant and row["transacted_at"] <= refund["transacted_at"]
+    ]
+
+
+def keep_originals(rows, rejected: set[int]):
+    return [
+        row
+        for row in rows
+        if int(row["id"]) not in rejected and not is_failed_status(row["status"]) and remaining(row) > 0
+    ]
+
+
+def closest(rows, refund):
+    target = parse_time(refund["transacted_at"])
+    return min(rows, key=lambda row: abs((parse_time(row["transacted_at"]) - target).total_seconds()))
+
+
+def mark_pair(conn, original_id: int, refund_id: int, method: str, now: str) -> None:
+    for tx_id, other in ((original_id, refund_id), (refund_id, original_id)):
+        conn.execute(
+            """
+            UPDATE transactions
+            SET refund_candidate = 1, refund_match_status = 'suspected',
+                refund_match_tx_id = ?, refund_match_method = ?, updated_at = ?
+            WHERE id = ? AND refund_match_status NOT IN ('confirmed', 'partial')
+            """,
+            (other, method, now, tx_id),
+        )
+
+
+def set_expense_offset(conn, expense, total: int, status: str, method: str, now: str, match_id: int | None = None) -> None:
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_offset_cents = ?, refund_match_status = ?, refund_candidate = 1,
+            refund_match_method = ?, refund_match_tx_id = COALESCE(?, refund_match_tx_id), updated_at = ?
+        WHERE id = ?
+        """,
+        (total, status, method, match_id, now, int(expense["id"])),
+    )
+
+
+def set_return_side(conn, refund, original, status: str, method: str, now: str) -> None:
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_match_status = ?, refund_match_tx_id = ?, refund_candidate = 1,
+            refund_match_method = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (status, int(original["id"]), method, now, int(refund["id"])),
+    )
+
+
+def mark_rejected(
+    conn, tx_id: int, now: str, *, drop_candidate: bool = False, clear_match: bool = True, method: str | None = None
+) -> None:
+    parts = ["refund_match_status = 'rejected'", "updated_at = ?"]
+    args: list = [now]
+    if drop_candidate:
+        parts.insert(0, "refund_candidate = 0")
+    if method is not None:
+        parts.append("refund_match_method = ?")
+        args.append(method)
+    if clear_match:
+        parts.append("refund_match_tx_id = NULL")
+    args.append(tx_id)
+    conn.execute(f"UPDATE transactions SET {', '.join(parts)} WHERE id = ?", args)
+
+
+def merchants_close(left: str | None, right: str | None) -> bool:
+    a, b = normalize_merchant(left), normalize_merchant(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 2 and short in long_
+
+
+def link_method(original: sqlite3.Row, refund) -> str:
+    overlap = order_keys(original) & order_keys(refund)
+    mo = (original["merchant_order_id"] or "").strip()
+    return "merchant_order" if mo and mo in overlap else "order_id"
+
+
+def income_refunds(conn) -> list[sqlite3.Row]:
+    return [
+        row
+        for row in conn.execute("SELECT * FROM transactions WHERE direction = 'in' ORDER BY transacted_at, id")
+        if "退款" in " ".join(str(row[k] or "") for k in ("status", "tx_type", "description", "merchant"))
+    ]
+
+
+def linked_refund_ids(conn) -> set[int]:
+    return {
+        int(r["refund_tx_id"])
+        for r in conn.execute(f"SELECT refund_tx_id FROM refund_links WHERE status IN {ACTIVE}")
+    }
+
+
+def returns_in_window(conn, original: sqlite3.Row, stated: int) -> list[sqlite3.Row]:
+    start, end = parse_time(original["transacted_at"]), parse_time(original["transacted_at"]) + WINDOW
+    return [
+        row
+        for row in income_refunds(conn)
+        if row["platform"] == original["platform"]
+        and start <= parse_time(row["transacted_at"]) <= end
+        and int(row["amount_cents"]) == stated
+    ]
+
+
+def ids_on_cards(cases: list[dict]) -> set[int]:
+    ids: set[int] = set()
+    for case in cases:
+        if case.get("refund"):
+            ids.add(int(case["refund"]["id"]))
+        for row in case.get("refund_returns") or []:
+            ids.add(int(row["id"]))
+    return ids
+
+
+def parse_time(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
-
-
-def month_bounds(month: str) -> tuple[str, str]:
-    year, mon = (int(part) for part in month.split("-"))
-    start = f"{year:04d}-{mon:02d}-01 00:00:00"
-    if mon == 12:
-        end = f"{year + 1:04d}-01-01 00:00:00"
-    else:
-        end = f"{year:04d}-{mon + 1:02d}-01 00:00:00"
-    return start, end
