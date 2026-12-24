@@ -156,3 +156,6 @@ def test_category_orders_annotate_refund_against_net_header(tmp_path):
     # 清单页 keeps its existing refund note.
     assert "（已退款）" in js
     assert "（退款 ¥${yuan(tx.refund_offset_cents)}）" in js
+    css = (ROOT / "app" / "static" / "styles.css").read_text(encoding="utf-8")
+    assert "#orders-list .tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) max-content; }" in css
+    assert ".tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }" in css
