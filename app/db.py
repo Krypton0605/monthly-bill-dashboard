@@ -84,6 +84,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE transactions ADD COLUMN suggestion_confidence REAL NOT NULL DEFAULT 0")
     if "refund_offset_cents" not in columns:
         conn.execute("ALTER TABLE transactions ADD COLUMN refund_offset_cents INTEGER NOT NULL DEFAULT 0")
+    if "user_note" not in columns:
+        conn.execute("ALTER TABLE transactions ADD COLUMN user_note TEXT NOT NULL DEFAULT ''")
 
 
 def _migrate_existing_constraints(path: Path) -> None:

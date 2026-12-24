@@ -6,7 +6,7 @@ private let serverPort = 8765
 private let appURL = URL(string: "http://\(serverHost):\(serverPort)")!
 private let healthURL = URL(string: "http://\(serverHost):\(serverPort)/api/health")!
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private var backendProcess: Process?
     private var stderrPipe: Pipe?
     private var ownsBackend = false
@@ -15,19 +15,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var stderrBuffer = Data()
     private let bufferLock = NSLock()
 
-    private var controlWindow: NSWindow?
-    private var statusLabel: NSTextField?
-    private var detailLabel: NSTextField?
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         setupMenus()
-        setupControlWindow()
 
         guard let projectRoot = resolveProjectRoot() else {
             showAlert(
                 title: "找不到工作台目录",
-                message: "请确认「月末账单工作台」文件夹完整，且里面包含 .venv 虚拟环境。"
+                message: "请把「月末账单工作台.app」留在原项目文件夹内使用（需要访问同级目录的 .venv 与 data）。"
             )
             NSApp.terminate(nil)
             return
@@ -36,23 +31,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isServerHealthy(timeout: 0.5) {
             ownsBackend = false
             didBecomeReady = true
-            updateStatus(
-                "检测到 http://\(serverHost):\(serverPort) 已在运行",
-                detail: "按 ⌘Q 或点下方按钮可退出本图标（不会关闭外部已启动的服务）。"
-            )
             openBrowser()
             return
         }
 
-        updateStatus(
-            "正在启动本机服务…",
-            detail: "启动后会自动打开浏览器；需要完全退出时，切回本窗口按 ⌘Q 即可。"
-        )
         startBackend(projectRoot: projectRoot)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showControlWindow()
+        openBrowser()
         return true
     }
 
@@ -65,20 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         openItem.target = self
         menu.addItem(openItem)
-
-        let showItem = NSMenuItem(
-            title: "显示控制面板",
-            action: #selector(showControlWindowAction),
-            keyEquivalent: ""
-        )
-        showItem.target = self
-        menu.addItem(showItem)
         return menu
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
-        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -104,81 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openBrowser()
     }
 
-    @objc private func showControlWindowAction() {
-        showControlWindow()
-    }
-
     @objc private func quitAction() {
         NSApp.terminate(nil)
     }
 
     private func openBrowser() {
         NSWorkspace.shared.open(appURL)
-    }
-
-    private func showControlWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        controlWindow?.makeKeyAndOrderFront(nil)
-    }
-
-    private func setupControlWindow() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 390, height: 158),
-            styleMask: [.titled, .closable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "月末账单工作台"
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        window.center()
-
-        let content = NSView(frame: window.contentRect(forFrameRect: window.frame))
-
-        let titleField = NSTextField(labelWithString: "正在准备…")
-        titleField.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        titleField.frame = NSRect(x: 20, y: 108, width: 350, height: 22)
-
-        let infoField = NSTextField(wrappingLabelWithString: "按 ⌘Q 或点下方「退出工作台」可停止服务并退出。")
-        infoField.font = NSFont.systemFont(ofSize: 12)
-        infoField.textColor = .secondaryLabelColor
-        infoField.frame = NSRect(x: 20, y: 62, width: 350, height: 40)
-
-        let openBtn = NSButton(
-            title: "在浏览器中打开",
-            target: self,
-            action: #selector(openBrowserAction)
-        )
-        openBtn.bezelStyle = .rounded
-        openBtn.keyEquivalent = "o"
-        openBtn.keyEquivalentModifierMask = [.command]
-        openBtn.frame = NSRect(x: 20, y: 18, width: 148, height: 32)
-
-        let quitBtn = NSButton(
-            title: "退出工作台 (⌘Q)",
-            target: self,
-            action: #selector(quitAction)
-        )
-        quitBtn.bezelStyle = .rounded
-        quitBtn.keyEquivalent = "q"
-        quitBtn.keyEquivalentModifierMask = [.command]
-        quitBtn.frame = NSRect(x: 214, y: 18, width: 156, height: 32)
-
-        content.addSubview(titleField)
-        content.addSubview(infoField)
-        content.addSubview(openBtn)
-        content.addSubview(quitBtn)
-        window.contentView = content
-        window.orderFront(nil)
-
-        controlWindow = window
-        statusLabel = titleField
-        detailLabel = infoField
-    }
-
-    private func updateStatus(_ status: String, detail: String) {
-        statusLabel?.stringValue = status
-        detailLabel?.stringValue = detail
     }
 
     private func setupMenus() {
@@ -194,14 +99,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         openItem.target = self
         appMenu.addItem(openItem)
-
-        let showItem = NSMenuItem(
-            title: "显示控制面板",
-            action: #selector(showControlWindowAction),
-            keyEquivalent: "1"
-        )
-        showItem.target = self
-        appMenu.addItem(showItem)
 
         appMenu.addItem(NSMenuItem.separator())
 
@@ -303,10 +200,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     DispatchQueue.main.async {
                         if !self.isTerminating {
                             self.didBecomeReady = true
-                            self.updateStatus(
-                                "本机服务运行中：http://\(serverHost):\(serverPort)",
-                                detail: "关闭此面板只隐藏窗口；按 ⌘Q、Dock 右键退出或在网页点「退出工作台」都会完全停服。"
-                            )
                             self.openBrowser()
                         }
                     }
