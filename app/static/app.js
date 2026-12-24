@@ -712,13 +712,23 @@ function transactionItem(tx, options) {
   rowActions.className = "row-actions";
   const money = document.createElement("div");
   money.className = `money ${tx.direction === "in" ? "in" : "out"}`;
-  money.textContent = yuan(tx.amount_cents);
-  if (tx.direction === "out" && tx.refund_offset_cents > 0) {
-    const isFullRefund = tx.refund_offset_cents >= tx.amount_cents;
-    const refundNote = document.createElement("span");
-    refundNote.className = "meta";
-    refundNote.textContent = isFullRefund ? "（已退款）" : `（退款 ¥${yuan(tx.refund_offset_cents)}）`;
-    money.append(refundNote);
+  const orderNet = Boolean(options && options.orderNet);
+  if (orderNet && tx.direction === "out" && tx.refund_offset_cents > 0) {
+    const net = Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)));
+    money.textContent = yuan(net);
+    const original = document.createElement("span");
+    original.className = "money-original";
+    original.textContent = yuan(tx.amount_cents);
+    money.append(original);
+  } else {
+    money.textContent = yuan(tx.amount_cents);
+    if (tx.direction === "out" && tx.refund_offset_cents > 0) {
+      const isFullRefund = tx.refund_offset_cents >= tx.amount_cents;
+      const refundNote = document.createElement("span");
+      refundNote.className = "meta";
+      refundNote.textContent = isFullRefund ? "（已退款）" : `（退款 ¥${yuan(tx.refund_offset_cents)}）`;
+      money.append(refundNote);
+    }
   }
   if (options && options.editable && (tx.direction === "in" || tx.direction === "out")) {
     const control = rowCategoryToggle(tx, options);
@@ -2138,7 +2148,7 @@ async function loadOrders() {
     host.innerHTML = `<p class="empty">没有订单。</p>`;
     return;
   }
-  host.replaceChildren(transactionList(data.transactions, { showDate: true }));
+  host.replaceChildren(transactionList(data.transactions, { showDate: true, orderNet: true }));
 }
 
 

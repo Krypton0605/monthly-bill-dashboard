@@ -548,6 +548,15 @@ h2 {
 
 .tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }
 .tx .money { text-align: right; }
+#orders-list .tx .money-original {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: line-through;
+  white-space: nowrap;
+}
 
 .case.is-focus { outline: 2px solid var(--seal); }
 

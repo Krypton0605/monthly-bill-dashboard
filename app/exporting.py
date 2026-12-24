@@ -141,8 +141,13 @@ def _range_export_data(
 
 def _tx_category_label(item: dict) -> str:
     if item["direction"] == "out":
-        if item["category"]:
-            return f"{item['category']} / {item['subcategory'] or '其他'}"
+        suggested = (
+            f"{item['category']} / {item['subcategory'] or '其他'}" if item["category"] else ""
+        )
+        if item.get("category_origin") == "confirmed" and item["category"]:
+            return suggested
+        if suggested:
+            return f"未分类（建议：{suggested}）"
         return "未分类"
     if item["income_bucket_origin"] == "confirmed" and item["income_bucket"]:
         return item["income_bucket"]
