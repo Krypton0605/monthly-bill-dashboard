@@ -725,7 +725,7 @@ function transactionItem(tx, options) {
     if (tx.direction === "out" && tx.refund_offset_cents > 0) {
       const isFullRefund = tx.refund_offset_cents >= tx.amount_cents;
       const refundNote = document.createElement("span");
-      refundNote.className = "meta";
+      refundNote.className = "meta money-refund";
       refundNote.textContent = isFullRefund ? "（已退款）" : `（退款 ¥${yuan(tx.refund_offset_cents)}）`;
       money.append(refundNote);
     }
