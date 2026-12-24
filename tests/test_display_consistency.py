@@ -157,5 +157,9 @@ def test_category_orders_annotate_refund_against_net_header(tmp_path):
     assert "（已退款）" in js
     assert "（退款 ¥${yuan(tx.refund_offset_cents)}）" in js
     css = (ROOT / "app" / "static" / "styles.css").read_text(encoding="utf-8")
-    assert "#orders-list .tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) max-content; }" in css
+    assert "max-content" not in css
     assert ".tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }" in css
+    assert "#orders-list .tx .money { white-space: normal; }" in css
+    assert "#orders-list .tx .money .meta { display: block; }" in css
+    assert ".money { font-variant-numeric: tabular-nums; font-weight: 650; white-space: nowrap; }" in css
+    assert ".meta, .fine, .legend { color: var(--muted); font-size: 12px; }" in css

@@ -548,9 +548,9 @@ h2 {
 
 .tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }
 .tx .money { text-align: right; }
-/* 小类订单 rows keep the longer 退款/计入 note on one line inside the card. */
-#orders-list .tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) max-content; }
-#orders-list .tx .money { min-width: 112px; }
+/* 小类订单 keeps the original amount column; the longer refund note wraps inside it. */
+#orders-list .tx .money { white-space: normal; }
+#orders-list .tx .money .meta { display: block; }
 
 .case.is-focus { outline: 2px solid var(--seal); }
 
