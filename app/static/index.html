@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>月末官方账单整理工作台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=15">
+  <link rel="stylesheet" href="/static/styles.css?v=39">
 </head>
 <body>
   <div class="page">
@@ -25,65 +25,113 @@
         </div>
         <a id="review-link" class="chip chip-review" href="/review?queue=refund">待审核 <strong id="review-count">0</strong></a>
         <a id="import-link" class="chip chip-import" href="/import">导入</a>
+        <button type="button" id="export-btn" class="chip" aria-haspopup="dialog" aria-controls="export-dialog">导出</button>
         <button type="button" id="quit-btn" class="chip chip-quit" title="停止本机服务并退出工作台">退出工作台</button>
       </div>
     </header>
 
     <main id="home-view">
       <p id="home-alert" class="banner info" hidden></p>
-      <div class="workspace">
-        <section class="panel">
-          <div class="panel-head">
-            <h2 id="cal-title">月历</h2>
-            <p id="cal-meta" class="meta"></p>
-          </div>
-          <p class="legend">
-            <span><i class="swatch spend"></i>当天支出合计</span>
-            <span><i class="swatch extra"></i>已确认外快</span>
-          </p>
-          <p class="fine">上面是当天净支出，已经扣掉你确认过的退款。没确认的分类先算在「未分类」。下面的外快只统计确认过的。</p>
-          <div id="calendar" class="calendar" role="grid" aria-label="本月日历"></div>
-          <p id="cross-note" class="fine warn-text" hidden></p>
-          <section class="day-panel" aria-live="polite">
-            <h3 id="day-title">点某一天查看当天流水</h3>
-            <div id="day-list"></div>
-          </section>
-        </section>
+      <nav class="tabs home-tabs" role="tablist" aria-label="视图切换">
+        <button type="button" id="tab-overview" role="tab" aria-selected="true" aria-controls="overview-panel">总览</button>
+        <button type="button" id="tab-ledger" role="tab" aria-selected="false" aria-controls="ledger-panel">清单</button>
+      </nav>
 
-        <section class="panel">
-          <div class="panel-head">
-            <h2>本月衣食住行</h2>
-            <p id="report-total" class="meta"></p>
-          </div>
-          <div id="totals" class="totals"></div>
-          <div class="chart-toolbar">
-            <div class="segmented" role="group" aria-label="图表">
-              <button type="button" id="mode-donut" aria-pressed="true">构成</button>
-              <button type="button" id="mode-trend" aria-pressed="false">每日趋势</button>
-            </div>
-            <label class="drill-field">小类
-              <select id="drill">
-                <option value="">衣食住行构成</option>
-              </select>
-            </label>
-          </div>
-          <div id="chart" class="chart"></div>
-          <div class="side-block">
+      <section id="overview-panel" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="overview-grid">
+          <section class="panel">
             <div class="panel-head">
-              <h3>外快</h3>
-              <p class="export-row">
-                <a id="export-md" href="#">导出 Markdown</a>
-                <a id="export-xlsx" href="#">导出 Excel</a>
-              </p>
+              <h2 id="cal-title">月历</h2>
+              <p id="cal-meta" class="meta"></p>
             </div>
-            <div id="side-list"></div>
-            <div class="panel-head" style="margin-top:1rem">
-              <h3>余额宝收入</h3>
+            <p class="legend">
+              <span><i class="swatch spend"></i>当天支出合计</span>
+              <span><i class="swatch extra"></i>已确认外快</span>
+            </p>
+            <p class="fine">上面是当天净支出，已经扣掉你确认过的退款。没确认的分类先算在「未分类」。下面的外快只统计确认过的。点某一天会切到「清单」查看当天明细。</p>
+            <div id="calendar" class="calendar" role="grid" aria-label="本月日历"></div>
+            <p id="cross-note" class="fine warn-text" hidden></p>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <h2>本月衣食住行</h2>
+              <p id="report-total" class="meta"></p>
             </div>
-            <div id="yuebao-list"></div>
+            <div id="totals" class="totals"></div>
+            <div class="chart-toolbar">
+              <div class="segmented" role="group" aria-label="图表">
+                <button type="button" id="mode-donut" aria-pressed="true">构成</button>
+                <button type="button" id="mode-trend" aria-pressed="false">每日趋势</button>
+              </div>
+              <label class="drill-field">小类
+                <select id="drill">
+                  <option value="">衣食住行构成</option>
+                </select>
+              </label>
+            </div>
+            <div id="chart" class="chart"></div>
+          </section>
+        </div>
+      </section>
+
+      <section class="panel ledger-panel" id="ledger-panel" role="tabpanel" aria-labelledby="tab-ledger" hidden>
+        <div class="panel-head">
+          <h2>账单明细</h2>
+          <p id="filter-range-label" class="meta"></p>
+        </div>
+        <div class="filter-bar">
+          <div class="segmented" role="group" aria-label="时间范围">
+            <button type="button" data-range="month" aria-pressed="true">本月</button>
+            <button type="button" data-range="prev" aria-pressed="false">上月</button>
+            <button type="button" data-range="last3" aria-pressed="false">近 3 个月</button>
+            <button type="button" data-range="custom" aria-pressed="false">自定义</button>
           </div>
-        </section>
-      </div>
+          <div id="filter-custom-dates" class="filter-dates" hidden>
+            <input type="date" id="filter-start" aria-label="开始日期">
+            <span class="meta">至</span>
+            <input type="date" id="filter-end" aria-label="结束日期">
+          </div>
+          <div class="segmented" role="group" aria-label="收支类型">
+            <button type="button" data-direction="all" aria-pressed="true">全部</button>
+            <button type="button" data-direction="out" aria-pressed="false">支出</button>
+            <button type="button" data-direction="in" aria-pressed="false">收入</button>
+          </div>
+        </div>
+        <div id="mini-calendar-wrap" class="mini-calendar-wrap">
+          <div class="date-strip" id="date-strip">
+            <div class="date-strip-info">
+              <button type="button" id="mini-cal-prev" class="mini-cal-nav" aria-label="上个月" hidden>‹</button>
+              <strong id="date-strip-month">本月</strong>
+              <button type="button" id="mini-cal-next" class="mini-cal-nav" aria-label="下个月" hidden>›</button>
+            </div>
+          </div>
+          <div id="mini-calendar" class="calendar mini-calendar" role="grid" aria-label="选择单日"></div>
+        </div>
+        <div id="income-category-panel" class="income-category-panel" hidden>
+          <div class="panel-head">
+            <h3>收入分类汇总</h3>
+            <p id="income-category-total" class="meta"></p>
+          </div>
+          <p class="fine">按当前时间范围统计收入，和下面的小计口径一致。已确认的收入按确认的分类计；还没确认的收入即使已有建议，也先记在「待定」。点某一类可以只看这一类。再点一次已选中的分类会保持当前选择，要回到全部收入，点「全部收入分类」。</p>
+          <div id="income-category-totals" class="totals income-totals income-merged" role="group" aria-label="收入分类"></div>
+        </div>
+        <div id="expense-category-panel" class="income-category-panel" hidden>
+          <div class="panel-head">
+            <h3>支出分类汇总</h3>
+            <p id="expense-category-total" class="meta"></p>
+          </div>
+          <p class="fine">按当前时间范围统计支出，金额按原始金额相加，和下面的支出小计口径一致。交易关闭、支付失败、待付款的流水仍会显示在下方列表并标记「未计入」，但不计入这里的分类汇总和小计。已确认的支出按确认的大类和小类计；还没确认的支出即使已有建议，也先记在「未分类」。上方「本月衣食住行」是扣掉确认退款后的净支出，口径不同。点某一类可以只看这一类；点某个大类后，下面会列出这个大类的小类。要回到全部支出，点「全部支出分类」。</p>
+          <div id="expense-category-totals" class="totals expense-totals expense-merged" role="group" aria-label="支出大类"></div>
+          <div id="expense-subcategory-block" class="expense-subcategory-block" hidden>
+            <p id="expense-subcategory-label" class="meta"></p>
+            <div id="expense-subcategory-totals" class="totals expense-sub-totals" role="group" aria-label="支出小类"></div>
+          </div>
+        </div>
+        <p id="filter-notice" class="banner warn" hidden></p>
+        <p id="filter-subtotal" class="filter-subtotal" aria-live="polite"></p>
+        <div id="filter-list"></div>
+      </section>
     </main>
 
     <main id="import-view" hidden>
@@ -164,17 +212,61 @@
       </section>
     </main>
 
+    <dialog id="day-dialog" class="day-dialog" aria-labelledby="day-dialog-title">
+      <div class="day-dialog-head">
+        <div>
+          <h2 id="day-dialog-title">当天账单</h2>
+          <p id="day-dialog-meta" class="meta"></p>
+        </div>
+        <button type="button" id="day-dialog-close" class="quiet" aria-label="关闭弹窗">关闭</button>
+      </div>
+      <p id="day-dialog-notice" class="banner ok" hidden></p>
+      <div id="day-dialog-body" class="day-dialog-body"></div>
+    </dialog>
+
+    <dialog id="export-dialog" class="month-dialog" aria-labelledby="export-dialog-title">
+      <div class="month-dialog-head">
+        <h2 id="export-dialog-title">导出账单</h2>
+      </div>
+      <div class="export-options">
+        <p class="export-group-title">导出范围</p>
+        <div class="export-choices">
+          <label class="export-choice"><input type="radio" name="export-scope" value="month" checked><span class="export-choice-text">导出本月汇总 <span id="export-month-hint" class="meta"></span></span></label>
+          <label class="export-choice"><input type="radio" name="export-scope" value="current"><span class="export-choice-text">导出当前筛选 <span id="export-current-hint" class="meta"></span></span></label>
+          <label class="export-choice"><input type="radio" name="export-scope" value="custom"><span class="export-choice-text">自定义范围（选起止日期）</span></label>
+        </div>
+        <div id="export-custom-dates" class="filter-dates" hidden>
+          <input type="date" id="export-start" aria-label="导出开始日期">
+          <span class="meta">至</span>
+          <input type="date" id="export-end" aria-label="导出结束日期">
+        </div>
+        <p class="export-group-title">文件格式</p>
+        <div class="export-choices is-inline">
+          <label class="export-choice"><input type="radio" name="export-format" value="markdown" checked><span class="export-choice-text">Markdown</span></label>
+          <label class="export-choice"><input type="radio" name="export-format" value="excel"><span class="export-choice-text">Excel</span></label>
+        </div>
+        <p id="export-error" class="banner err" hidden></p>
+      </div>
+      <div class="month-dialog-actions">
+        <button type="button" class="month-dialog-close" id="export-cancel">取消</button>
+        <button type="button" class="month-dialog-confirm" id="export-confirm">导出</button>
+      </div>
+    </dialog>
+
     <dialog id="month-dialog" class="month-dialog" aria-labelledby="month-dialog-title">
       <div class="month-dialog-head">
-        <button type="button" id="month-prev-year" aria-label="上一年">‹</button>
         <h2 id="month-dialog-title">选择月份</h2>
-        <button type="button" id="month-next-year" aria-label="下一年">›</button>
       </div>
-      <div id="month-grid" class="month-grid"></div>
-      <p class="fine">有圆点的月份已经导入过账单。</p>
-      <form method="dialog">
-        <button type="submit" class="month-dialog-close">关闭</button>
-      </form>
+      <div class="month-wheels">
+        <div class="month-wheel-band" aria-hidden="true"></div>
+        <div id="month-wheel-year" class="month-wheel" role="listbox" aria-label="年份" tabindex="0"></div>
+        <div id="month-wheel-month" class="month-wheel" role="listbox" aria-label="月份" tabindex="0"></div>
+      </div>
+      <p class="fine">有圆点的月份已经导入过账单。年份只列出已有账单的年份（当前选中的年份也会列出）。</p>
+      <div class="month-dialog-actions">
+        <button type="button" class="month-dialog-close" id="month-cancel">取消</button>
+        <button type="button" class="month-dialog-confirm" id="month-confirm">确认</button>
+      </div>
     </dialog>
 
     <main id="closed-view" hidden>
@@ -187,6 +279,6 @@
 
     <footer class="foot">本地工作台 · 邮箱授权码只留在这台电脑 · 不上传账单文件</footer>
   </div>
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=42"></script>
 </body>
 </html>

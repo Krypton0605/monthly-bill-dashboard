@@ -742,8 +742,8 @@ def test_desktop_app_bundle_and_quit_button_present():
     html = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
     assert 'id="quit-btn"' in html
     assert 'id="closed-view"' in html
-    assert "styles.css?v=15" in html
-    assert "app.js?v=18" in html
+    assert "styles.css?v=39" in html
+    assert "app.js?v=42" in html
 
     bundle = ROOT / "月末账单工作台.app"
     executable = bundle / "Contents" / "MacOS" / "WorkbenchLauncher"
@@ -764,6 +764,8 @@ def test_desktop_app_bundle_and_quit_button_present():
     assert "bundleURL.deletingLastPathComponent()" in resolver
     assert "WorkbenchProjectRoot" not in resolver
     assert "fileURLWithPath" not in resolver
+    assert "NSWindow" not in swift
+    assert "setupControlWindow" not in swift
 
     import importlib.util
 
@@ -1050,3 +1052,62 @@ def test_subcategory_orders_match_chart_slice(client):
     assert 'id="review-back"' in review_page.text
     assert 'id="month-dialog"' in review_page.text
     assert 'type="month"' not in review_page.text
+
+
+def test_transactions_filter_date_bounds_and_direction(client):
+    _upload(client, WECHAT)
+    _upload(client, ALIPAY)
+    summary_before = client.get("/api/summary?month=2026-12").json()
+
+    # 1. 本月 + 收入: only income rows, subtotal == sum of listed amounts, neutral excluded
+    in_resp = client.get("/api/transactions", params={"start": "2026-12-01", "end": "2026-12-31", "direction": "in"})
+    assert in_resp.status_code == 200
+    in_body = in_resp.json()
+    assert in_body["count"] > 0
+    assert all(item["direction"] == "in" for item in in_body["transactions"])
+    assert in_body["in_cents"] == sum(item["amount_cents"] for item in in_body["transactions"])
+    assert in_body["total_cents"] == in_body["in_cents"]
+    assert in_body["out_cents"] == 0
+    # 上方当月总览不变
+    assert client.get("/api/summary?month=2026-12").json()["spending_cents"] == summary_before["spending_cents"]
+
+    # 2. 跨月自定义 + 支出: inclusive start/end days
+    _upload(client, FIXTURES / "alipay_classic_2026-11_demo.csv")
+    cross_resp = client.get(
+        "/api/transactions",
+        params={"start": "2026-11-01", "end": "2026-12-01", "direction": "out"},
+    )
+    assert cross_resp.status_code == 200
+    cross_body = cross_resp.json()
+    assert cross_body["count"] > 0
+    assert all(item["direction"] == "out" for item in cross_body["transactions"])
+    assert cross_body["out_cents"] == sum(item["amount_cents"] for item in cross_body["transactions"])
+    dates = {item["transacted_at"][:10] for item in cross_body["transactions"]}
+    assert "2026-12-01" in dates
+    assert all("2026-11-01" <= d <= "2026-12-01" for d in dates)
+
+    # 3. 切回「全部」: includes both in and out, excludes neutral
+    all_resp = client.get("/api/transactions", params={"start": "2026-12-01", "end": "2026-12-31", "direction": "all"})
+    assert all_resp.status_code == 200
+    all_body = all_resp.json()
+    assert all(item["direction"] in {"in", "out"} for item in all_body["transactions"])
+    assert all_body["in_cents"] == in_body["in_cents"]
+    assert all_body["out_cents"] == sum(
+        item["amount_cents"] for item in all_body["transactions"] if item["direction"] == "out"
+    )
+    assert all_body["count"] == len(all_body["transactions"])
+
+    # 4. 空区间: HTTP 200, empty list
+    empty_resp = client.get("/api/transactions", params={"start": "2025-01-01", "end": "2025-01-31", "direction": "all"})
+    assert empty_resp.status_code == 200
+    empty_body = empty_resp.json()
+    assert empty_body["count"] == 0
+    assert empty_body["in_cents"] == 0
+    assert empty_body["out_cents"] == 0
+    assert empty_body["transactions"] == []
+
+    # 5. 起止日期反了 / 非法类型: HTTP 400
+    bad_range = client.get("/api/transactions", params={"start": "2026-12-10", "end": "2026-12-01", "direction": "all"})
+    assert bad_range.status_code == 400
+    bad_dir = client.get("/api/transactions", params={"start": "2026-12-01", "end": "2026-12-10", "direction": "weird"})
+    assert bad_dir.status_code == 400

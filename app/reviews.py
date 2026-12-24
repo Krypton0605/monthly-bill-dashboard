@@ -10,7 +10,13 @@ from app.db import utc_now
 from app.refunds import ReviewError
 
 
-def confirm_category(conn: sqlite3.Connection, tx_id: int, category: str, subcategory: str) -> None:
+def confirm_category(
+    conn: sqlite3.Connection,
+    tx_id: int,
+    category: str,
+    subcategory: str,
+    remember: bool = True,
+) -> dict:
     if category not in MAJORS:
         raise ReviewError("大类只能是衣、食、住、行、其他。")
     subcategory = (subcategory or "").strip()
@@ -23,8 +29,9 @@ def confirm_category(conn: sqlite3.Connection, tx_id: int, category: str, subcat
         raise ReviewError("只有支出才归到衣食住行。中性交易和收入请在收入里处理。")
     now = utc_now()
     normalized = normalize_merchant(row["merchant"])
-    _write_category(conn, normalized, category, subcategory, now)
-    if not normalized:
+    if not remember or not normalized:
+        if remember and normalized:
+            _write_category(conn, normalized, category, subcategory, now)
         conn.execute(
             """
             UPDATE transactions
@@ -35,7 +42,8 @@ def confirm_category(conn: sqlite3.Connection, tx_id: int, category: str, subcat
             """,
             (category, subcategory, category, subcategory, now, tx_id),
         )
-        return
+        return {"updated_count": 1, "remembered_merchant": ""}
+    _write_category(conn, normalized, category, subcategory, now)
     candidates = conn.execute(
         """
         SELECT id, merchant FROM transactions
@@ -59,6 +67,7 @@ def confirm_category(conn: sqlite3.Connection, tx_id: int, category: str, subcat
         """,
         (category, subcategory, category, subcategory, now, *target_ids),
     )
+    return {"updated_count": len(target_ids), "remembered_merchant": normalized}
 
 
 def confirm_income(conn: sqlite3.Connection, tx_id: int, bucket: str, whitelist: bool) -> None:
@@ -192,3 +201,22 @@ def _write_whitelist(conn, merchant: str, platform: str, bucket: str, now: str) 
         """,
         (merchant, bucket, now),
     )
+
+
+MAX_USER_NOTE_LENGTH = 500
+
+
+def update_user_note(conn: sqlite3.Connection, tx_id: int, user_note: str) -> str:
+    row = conn.execute("SELECT id, direction FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    if row is None:
+        raise ReviewError("没有找到这笔流水。")
+    if row["direction"] not in {"in", "out"}:
+        raise ReviewError("只有收入或支出流水可以写备注。")
+    cleaned = str(user_note or "").strip()
+    if len(cleaned) > MAX_USER_NOTE_LENGTH:
+        raise ReviewError(f"备注最多 {MAX_USER_NOTE_LENGTH} 个字。")
+    conn.execute(
+        "UPDATE transactions SET user_note = ?, updated_at = ? WHERE id = ?",
+        (cleaned, utc_now(), tx_id),
+    )
+    return cleaned

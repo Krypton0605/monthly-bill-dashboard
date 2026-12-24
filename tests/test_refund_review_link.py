@@ -75,4 +75,4 @@ def test_refund_link_only_when_the_review_card_exists(client):
     assert "tx.refund_pending" in script
     assert "queue=refund&tx=" in script
     html = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    assert "app.js?v=18" in html
+    assert "app.js?v=42" in html

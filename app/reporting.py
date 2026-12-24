@@ -8,6 +8,7 @@ from datetime import datetime
 
 from app.categorize import is_failed_status
 from app.constants import (
+    INCOME_BUCKETS,
     DEFAULT_SUB,
     DIRECTION_LABELS,
     MAJORS,
@@ -37,6 +38,11 @@ def _direction_label(row: sqlite3.Row) -> str:
 
 def counts_as_spending(row: sqlite3.Row) -> bool:
     return row["direction"] == "out" and not is_failed_status(row["status"])
+
+
+def is_offset_refund_income(row: sqlite3.Row) -> bool:
+    """Income row already confirmed as offsetting an expense; excluded from income totals."""
+    return row["direction"] == "in" and row["refund_match_status"] in {"confirmed", "partial"}
 
 
 def net_spend_cents(row: sqlite3.Row) -> int:
@@ -299,6 +305,221 @@ def build_day(conn: sqlite3.Connection, day: str) -> dict:
     }
 
 
+INCOME_PENDING = "待定"
+
+
+def income_category(row: sqlite3.Row) -> str:
+    """Income category used for the income summary and filter.
+
+    Only a confirmed bucket counts. Income that is not confirmed yet stays in
+    待定 even when it already has a suggestion, so a suggestion is never shown
+    as if it had been confirmed.
+    """
+    confirmed = row["confirmed_income_bucket"]
+    return confirmed if confirmed in INCOME_BUCKETS else INCOME_PENDING
+
+
+EXPENSE_CATEGORIES: tuple[str, ...] = (*MAJORS, UNCATEGORIZED)
+
+
+def expense_category(row: sqlite3.Row) -> str:
+    """Expense major used for the expense summary and filter.
+
+    Follows the monthly 衣食住行 chart (chart_slice): only a confirmed major
+    counts, so an expense that is not confirmed yet stays in 未分类 even when it
+    already has a suggestion. A confirmed 「行」 whose subcategory is not valid
+    and has no default falls back to 未分类 there, and does the same here.
+    Unlike the chart, amounts are the raw amount_cents, not net of refunds.
+    """
+    category = row["confirmed_category"]
+    if category not in MAJORS:
+        return UNCATEGORIZED
+    if not is_allowed_subcategory(category, row["confirmed_subcategory"]):
+        if DEFAULT_SUB.get(category) is None:
+            return UNCATEGORIZED
+    return category
+
+
+def expense_slice(row: sqlite3.Row) -> tuple[str, str]:
+    """(major, subcategory) for the expense subcategory summary and filter.
+
+    Same category rules as chart_slice, but independent of refunds: amounts in
+    the expense summary are raw amount_cents, so fully refunded rows still count.
+    """
+    major = expense_category(row)
+    if major == UNCATEGORIZED:
+        return (UNCATEGORIZED, UNCATEGORIZED)
+    subcategory = row["confirmed_subcategory"]
+    if not is_allowed_subcategory(major, subcategory):
+        subcategory = DEFAULT_SUB.get(major)
+    return (major, (subcategory or "").strip())
+
+
+def _subcategory_sort_key(major: str, subcategory: str) -> tuple[int, int, str]:
+    major_index = EXPENSE_CATEGORIES.index(major)
+    order = [name for name, owner in SUBCATEGORY_CHOICES if owner == major]
+    if subcategory in order:
+        return (major_index, order.index(subcategory), subcategory)
+    return (major_index, len(order), subcategory)
+
+
+def build_transactions_filter(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    direction: str = "all",
+    income_bucket: str = "",
+    expense_category_filter: str = "",
+    expense_subcategory_filter: str = "",
+) -> dict:
+    """List non-neutral transactions in [start_date, end_date] inclusive, filtered by direction."""
+    from datetime import timedelta
+
+    match_pending(conn)
+    start_ts = f"{start_date} 00:00:00"
+    end_exclusive = (datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+    if direction in {"in", "out"}:
+        rows = conn.execute(
+            """
+            SELECT * FROM transactions
+            WHERE transacted_at >= ? AND transacted_at < ?
+              AND direction = ?
+            ORDER BY transacted_at DESC, id DESC
+            """,
+            (start_ts, end_exclusive, direction),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT * FROM transactions
+            WHERE transacted_at >= ? AND transacted_at < ?
+              AND direction != 'neutral'
+            ORDER BY transacted_at DESC, id DESC
+            """,
+            (start_ts, end_exclusive),
+        ).fetchall()
+
+    flagged = _flagged_ids(conn, [row["id"] for row in rows])
+    months = {row["transacted_at"][:7] for row in rows}
+    pending_refund_ids: set[int] = set()
+    for month in months:
+        pending_refund_ids.update(open_case_tx_ids(conn, month))
+
+    income_summary = None
+    if direction == "in":
+        # Same rows and same raw amount_cents as the income subtotal, excluding
+        # refund rows already confirmed as offsetting an expense so they are not
+        # double-counted on both the spending and income sides.
+        by_bucket = {name: {"cents": 0, "count": 0} for name in INCOME_BUCKETS}
+        income_total = 0
+        for row in rows:
+            if is_offset_refund_income(row):
+                continue
+            slot = by_bucket[income_category(row)]
+            slot["cents"] += int(row["amount_cents"])
+            slot["count"] += 1
+            income_total += int(row["amount_cents"])
+        income_summary = {
+            "income_bucket": income_bucket or "",
+            "income_total_cents": income_total,
+            "income_categories": [
+                {"key": name, "cents": by_bucket[name]["cents"], "count": by_bucket[name]["count"]}
+                for name in INCOME_BUCKETS
+            ],
+        }
+        if income_bucket:
+            rows = [row for row in rows if income_category(row) == income_bucket]
+
+    expense_summary = None
+    if direction == "out":
+        # Same rows and same raw amount_cents as the expense subtotal, excluding
+        # failed/closed/unpaid rows via counts_as_spending to match overview/charts.
+        by_major = {name: {"cents": 0, "count": 0} for name in EXPENSE_CATEGORIES}
+        expense_total = 0
+        for row in rows:
+            if not counts_as_spending(row):
+                continue
+            slot = by_major[expense_category(row)]
+            slot["cents"] += int(row["amount_cents"])
+            slot["count"] += 1
+            expense_total += int(row["amount_cents"])
+        expense_summary = {
+            "expense_category": expense_category_filter or "",
+            "expense_total_cents": expense_total,
+            "expense_categories": [
+                {"key": name, "cents": by_major[name]["cents"], "count": by_major[name]["count"]}
+                for name in EXPENSE_CATEGORIES
+            ],
+        }
+        by_sub: dict[tuple[str, str], dict] = {}
+        for row in rows:
+            if not counts_as_spending(row):
+                continue
+            key = expense_slice(row)
+            slot = by_sub.setdefault(key, {"cents": 0, "count": 0})
+            slot["cents"] += int(row["amount_cents"])
+            slot["count"] += 1
+        expense_summary["expense_subcategory"] = expense_subcategory_filter or ""
+        expense_summary["expense_subcategories"] = [
+            {
+                "major": major,
+                "key": sub,
+                "label": UNCATEGORIZED if major == UNCATEGORIZED else f"{major} / {sub}",
+                "cents": by_sub[(major, sub)]["cents"],
+                "count": by_sub[(major, sub)]["count"],
+            }
+            for major, sub in sorted(by_sub, key=lambda pair: _subcategory_sort_key(*pair))
+        ]
+        if expense_subcategory_filter:
+            rows = [
+                row
+                for row in rows
+                if expense_slice(row) == (expense_category_filter, expense_subcategory_filter)
+            ]
+        elif expense_category_filter:
+            rows = [row for row in rows if expense_category(row) == expense_category_filter]
+
+    items = []
+    in_cents = 0
+    out_cents = 0
+    for row in rows:
+        amount = int(row["amount_cents"])
+        if row["direction"] == "in" and not is_offset_refund_income(row):
+            in_cents += amount
+        elif row["direction"] == "out" and counts_as_spending(row):
+            out_cents += amount
+        item = serialize_tx(row, row["id"] in flagged, pending_refund_ids)
+        if direction == "in":
+            item["income_category"] = income_category(row)
+        elif direction == "out":
+            item["expense_category"] = expense_category(row)
+            item["expense_subcategory"] = expense_slice(row)[1]
+        items.append(item)
+
+    if direction == "in":
+        total_cents = in_cents
+    elif direction == "out":
+        total_cents = out_cents
+    else:
+        total_cents = in_cents - out_cents
+
+    result = {
+        "start_date": start_date,
+        "end_date": end_date,
+        "direction": direction,
+        "count": len(items),
+        "in_cents": in_cents,
+        "out_cents": out_cents,
+        "total_cents": total_cents,
+        "transactions": items,
+    }
+    if income_summary is not None:
+        result.update(income_summary)
+    if expense_summary is not None:
+        result.update(expense_summary)
+    return result
+
+
 def build_review(conn: sqlite3.Connection, month: str, queue: str) -> dict:
     match_pending(conn)
     start, end = month_bounds(month)
@@ -415,6 +636,8 @@ def serialize_tx(
         "refund_offset_cents": int(row["refund_offset_cents"] or 0),
         "folded": _folded(row),
         "order_id": row["order_id"],
+        "remark": row["remark"] or "",
+        "user_note": row["user_note"] if "user_note" in row.keys() and row["user_note"] else "",
     }
 
 

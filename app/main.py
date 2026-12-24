@@ -17,8 +17,9 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.types import Scope
 
+from app.constants import INCOME_BUCKETS, MAJORS, UNCATEGORIZED
 from app.db import DEFAULT_DB, init_db, session
-from app.exporting import export_excel, export_markdown
+from app.exporting import export_excel, export_markdown, export_range_excel, export_range_markdown
 from app.importing import import_bytes
 from app.mailbox import get_settings, list_pending, mark_imported, pending_file, save_settings, scan_mailbox
 from app.parsing import ParseError
@@ -31,8 +32,15 @@ from app.refunds import (
     dismiss_unmatched,
     reject_link,
 )
-from app.reporting import MONTH_QUEUES, build_category_orders, build_day, build_review, build_summary
-from app.reviews import confirm_category, confirm_income
+from app.reporting import (
+    MONTH_QUEUES,
+    build_category_orders,
+    build_day,
+    build_review,
+    build_summary,
+    build_transactions_filter,
+)
+from app.reviews import confirm_category, confirm_income, update_user_note
 
 STATIC_DIR = Path(__file__).with_name("static")
 INDEX = STATIC_DIR / "index.html"
@@ -118,14 +126,48 @@ def create_app(
         with session(path) as conn:
             return build_category_orders(conn, month, category, subcategory)
 
+    @app.get("/api/transactions")
+    def transactions(
+        start: str,
+        end: str,
+        direction: str = "all",
+        income_bucket: str = "",
+        expense_category: str = "",
+        expense_subcategory: str = "",
+    ):
+        _require_date(start)
+        _require_date(end)
+        if direction not in {"all", "in", "out"}:
+            raise HTTPException(status_code=400, detail="类型只能是全部、收入或支出。")
+        income_bucket = (income_bucket or "").strip()
+        # The income category filter only applies while looking at income.
+        if direction != "in" or income_bucket in {"", "all"}:
+            income_bucket = ""
+        elif income_bucket not in INCOME_BUCKETS:
+            raise HTTPException(status_code=400, detail="收入分类不在约定的几种里。")
+        expense_category = (expense_category or "").strip()
+        # The expense category filter only applies while looking at expenses.
+        if direction != "out" or expense_category in {"", "all"}:
+            expense_category = ""
+        elif expense_category not in (*MAJORS, UNCATEGORIZED):
+            raise HTTPException(status_code=400, detail="支出大类不在约定的几种里。")
+        expense_subcategory = (expense_subcategory or "").strip()
+        # A subcategory only narrows an expense list, and only inside one major,
+        # so 「其他」 under different majors is never mixed.
+        if direction != "out" or not expense_category:
+            expense_subcategory = ""
+        elif expense_category == UNCATEGORIZED and expense_subcategory != UNCATEGORIZED:
+            expense_subcategory = ""
+        if start > end:
+            raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期。")
+        with session(path) as conn:
+            return build_transactions_filter(
+                conn, start, end, direction, income_bucket, expense_category, expense_subcategory
+            )
+
     @app.get("/api/days/{day}")
     def day(day: str):
-        if not DATE_RE.fullmatch(day):
-            raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD。")
-        try:
-            datetime.strptime(day, "%Y-%m-%d")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="没有这一天。") from exc
+        _require_date(day)
         with session(path) as conn:
             return build_day(conn, day)
 
@@ -182,10 +224,20 @@ def create_app(
             raise HTTPException(status_code=400, detail="缺少要分类的流水。") from exc
         try:
             with session(path) as conn:
-                confirm_category(conn, tx_id, payload.get("category") or "", payload.get("subcategory") or "")
+                result = confirm_category(
+                    conn,
+                    tx_id,
+                    payload.get("category") or "",
+                    payload.get("subcategory") or "",
+                    remember=bool(payload.get("remember", True)),
+                )
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
-        return {"ok": True}
+        return {
+            "ok": True,
+            "updated_count": result["updated_count"],
+            "remembered_merchant": result["remembered_merchant"],
+        }
 
     @app.post("/api/review/income")
     def review_income(payload: dict = Body(...)):
@@ -199,6 +251,19 @@ def create_app(
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
         return {"ok": True}
+
+    @app.post("/api/transactions/note")
+    def transaction_note(payload: dict = Body(...)):
+        try:
+            tx_id = int(payload.get("tx_id"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="缺少要备注的流水。") from exc
+        try:
+            with session(path) as conn:
+                saved = update_user_note(conn, tx_id, payload.get("user_note") or "")
+        except ReviewError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+        return {"ok": True, "user_note": saved}
 
     @app.get("/api/mailbox")
     def mailbox_get():
@@ -266,6 +331,50 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{month}-bill.xlsx"'},
         )
 
+    @app.get("/api/export/range/markdown")
+    def export_range_md(
+        start: str,
+        end: str,
+        direction: str = "all",
+        income_bucket: str = "",
+        expense_category: str = "",
+        expense_subcategory: str = "",
+    ):
+        start, end, direction, income_bucket, expense_category, expense_subcategory = _validate_filter_params(
+            start, end, direction, income_bucket, expense_category, expense_subcategory
+        )
+        with session(path) as conn:
+            text = export_range_markdown(
+                conn, start, end, direction, income_bucket, expense_category, expense_subcategory
+            )
+        return Response(
+            content=text.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{start}_to_{end}-bill.md"'},
+        )
+
+    @app.get("/api/export/range/excel")
+    def export_range_xlsx(
+        start: str,
+        end: str,
+        direction: str = "all",
+        income_bucket: str = "",
+        expense_category: str = "",
+        expense_subcategory: str = "",
+    ):
+        start, end, direction, income_bucket, expense_category, expense_subcategory = _validate_filter_params(
+            start, end, direction, income_bucket, expense_category, expense_subcategory
+        )
+        with session(path) as conn:
+            payload = export_range_excel(
+                conn, start, end, direction, income_bucket, expense_category, expense_subcategory
+            )
+        return Response(
+            content=payload,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{start}_to_{end}-bill.xlsx"'},
+        )
+
     @app.post("/api/import")
     async def import_file(file: UploadFile = File(...), password: str = Form("")):
         payload = await file.read()
@@ -289,9 +398,50 @@ def create_app(
     return app
 
 
+def _validate_filter_params(
+    start: str,
+    end: str,
+    direction: str,
+    income_bucket: str,
+    expense_category: str,
+    expense_subcategory: str,
+) -> tuple[str, str, str, str, str, str]:
+    _require_date(start)
+    _require_date(end)
+    if direction not in {"all", "in", "out"}:
+        raise HTTPException(status_code=400, detail="类型只能是全部、收入或支出。")
+    income_bucket = (income_bucket or "").strip()
+    if direction != "in" or income_bucket in {"", "all"}:
+        income_bucket = ""
+    elif income_bucket not in INCOME_BUCKETS:
+        raise HTTPException(status_code=400, detail="收入分类不在约定的几种里。")
+    expense_category = (expense_category or "").strip()
+    if direction != "out" or expense_category in {"", "all"}:
+        expense_category = ""
+    elif expense_category not in (*MAJORS, UNCATEGORIZED):
+        raise HTTPException(status_code=400, detail="支出大类不在约定的几种里。")
+    expense_subcategory = (expense_subcategory or "").strip()
+    if direction != "out" or not expense_category:
+        expense_subcategory = ""
+    elif expense_category == UNCATEGORIZED and expense_subcategory != UNCATEGORIZED:
+        expense_subcategory = ""
+    if start > end:
+        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期。")
+    return start, end, direction, income_bucket, expense_category, expense_subcategory
+
+
 def _require_month(month: str) -> None:
     if not MONTH_RE.fullmatch(month or ""):
         raise HTTPException(status_code=400, detail="月份格式应为 YYYY-MM。")
+
+
+def _require_date(value: str) -> None:
+    if not DATE_RE.fullmatch(value or ""):
+        raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD。")
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="没有这一天。") from exc
 
 
 def _yuan_to_cents(value) -> int:

@@ -13,6 +13,16 @@ const state = {
   summary: null,
   selectedDate: null,
   chartMode: "donut",
+  homeTab: "overview",
+  filter: {
+    preset: "month",
+    direction: "all",
+    start: "",
+    end: "",
+    incomeBucket: "",
+    expenseCategory: "",
+    expenseSubcategory: "",
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -92,10 +102,6 @@ function syncLinks() {
   if (monthLabelNode) monthLabelNode.textContent = monthLabel(month);
   const reviewBack = $("review-back");
   if (reviewBack) reviewBack.href = homeHref(month);
-  const md = $("export-md");
-  const xlsx = $("export-xlsx");
-  if (md) md.href = `/api/export/markdown?month=${month}`;
-  if (xlsx) xlsx.href = `/api/export/excel?month=${month}`;
 }
 
 async function refreshChrome() {
@@ -127,10 +133,10 @@ function renderHome(summary) {
     : "";
   renderBanner(summary);
   renderCalendar(summary);
+  renderMiniCalendar(summary);
+  syncDateStrip();
   renderTotals(summary);
   renderChart();
-  renderSide(summary);
-  renderYuebao(summary);
   const note = $("cross-note");
   if (summary.cross_platform_open > 0) {
     note.hidden = false;
@@ -387,115 +393,257 @@ function trendSvg(summary) {
   return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="每日支出趋势">${empty}${bars}${labels}</svg>`;
 }
 
-function renderSide(summary) {
-  const host = $("side-list");
-  host.replaceChildren();
-  if (!summary.side_income.length) {
-    const empty = document.createElement("p");
-    empty.className = "empty";
-    empty.textContent = "还没有已确认的外快。收入会先停在待审核里，确认之后才出现在这里。";
-    host.append(empty);
-    return;
-  }
-  const list = document.createElement("ul");
-  list.className = "side-list";
-  summary.side_income.forEach((item) => {
-    const li = document.createElement("li");
-    li.className = "tx";
-    const time = document.createElement("time");
-    time.textContent = `${item.date.slice(5)} ${item.time}`;
-    const body = document.createElement("div");
-    const who = document.createElement("div");
-    who.className = "who";
-    who.textContent = item.merchant || "（无对方）";
-    const desc = document.createElement("div");
-    desc.className = "desc";
-    desc.textContent = item.description || "";
-    body.append(who, desc);
-    const money = document.createElement("div");
-    money.className = "money in";
-    money.textContent = yuan(item.amount_cents);
-    li.append(time, body, money);
-    list.append(li);
-  });
-  host.append(list);
+function setHomeTab(tab) {
+  const next = tab === "ledger" ? "ledger" : "overview";
+  state.homeTab = next;
+  const overviewTab = $("tab-overview");
+  const ledgerTab = $("tab-ledger");
+  const overviewPanel = $("overview-panel");
+  const ledgerPanel = $("ledger-panel");
+  if (overviewTab) overviewTab.setAttribute("aria-selected", next === "overview" ? "true" : "false");
+  if (ledgerTab) ledgerTab.setAttribute("aria-selected", next === "ledger" ? "true" : "false");
+  if (overviewPanel) overviewPanel.hidden = next !== "overview";
+  if (ledgerPanel) ledgerPanel.hidden = next !== "ledger";
 }
 
+function wireHomeTabs() {
+  const overviewTab = $("tab-overview");
+  const ledgerTab = $("tab-ledger");
+  if (overviewTab) overviewTab.addEventListener("click", () => setHomeTab("overview"));
+  if (ledgerTab) ledgerTab.addEventListener("click", () => setHomeTab("ledger"));
+  setHomeTab(state.homeTab);
+}
 
-function renderYuebao(summary) {
-  const host = $("yuebao-list");
-  if (!host) return;
-  host.replaceChildren();
-  const rows = summary.yuebao_income || [];
-  if (!rows.length) {
-    const empty = document.createElement("p");
-    empty.className = "empty";
-    empty.textContent = "这个月还没有余额宝收入。收益会自动确认，不算外快。";
-    host.append(empty);
-    return;
+let miniCalMonths = [];
+let miniCalMonth = "";
+let miniCalRangeKey = "";
+const miniCalSummaryCache = new Map();
+
+function monthsInRange(start, end) {
+  if (!start || !end || start > end) return [];
+  const list = [];
+  let current = start.slice(0, 7);
+  const last = end.slice(0, 7);
+  while (current <= last && list.length < 120) {
+    list.push(current);
+    current = shiftMonth(current, 1);
   }
-  const list = document.createElement("ul");
-  list.className = "side-list";
-  rows.forEach((item) => {
-    const li = document.createElement("li");
-    li.className = "tx";
-    const time = document.createElement("time");
-    time.textContent = `${item.date.slice(5)} ${item.time}`;
-    const body = document.createElement("div");
-    const who = document.createElement("div");
-    who.className = "who";
-    who.textContent = item.merchant || "（无对方）";
-    const desc = document.createElement("div");
-    desc.className = "desc";
-    desc.textContent = item.description || "";
-    body.append(who, desc);
-    const money = document.createElement("div");
-    money.className = "money in";
-    money.textContent = yuan(item.amount_cents);
-    li.append(time, body, money);
-    list.append(li);
+  return list;
+}
+
+function syncDateStrip() {
+  const monthNode = $("date-strip-month");
+  const prevBtn = $("mini-cal-prev");
+  const nextBtn = $("mini-cal-next");
+  const shown = miniCalMonth || state.month;
+  if (monthNode) monthNode.textContent = monthLabel(shown);
+  const multi = miniCalMonths.length > 1;
+  const idx = miniCalMonths.indexOf(shown);
+  if (prevBtn) {
+    prevBtn.hidden = !multi;
+    prevBtn.disabled = !multi || idx <= 0;
+  }
+  if (nextBtn) {
+    nextBtn.hidden = !multi;
+    nextBtn.disabled = !multi || idx === -1 || idx >= miniCalMonths.length - 1;
+  }
+}
+
+async function fetchMiniCalSummary(month) {
+  if (!month) return null;
+  if (state.summary && state.summary.month === month) {
+    miniCalSummaryCache.set(month, state.summary);
+    return state.summary;
+  }
+  if (miniCalSummaryCache.has(month)) return miniCalSummaryCache.get(month);
+  try {
+    const response = await fetch(`/api/summary?month=${month}`);
+    if (!response.ok) return null;
+    const data = await response.json();
+    miniCalSummaryCache.set(month, data);
+    return data;
+  } catch (_err) {
+    return null;
+  }
+}
+
+async function syncMiniCalendarRange(start, end) {
+  const months = monthsInRange(start, end);
+  const key = `${start}|${end}`;
+  const rangeChanged = key !== miniCalRangeKey;
+  miniCalRangeKey = key;
+  miniCalMonths = months;
+  if (!months.length) {
+    miniCalMonth = state.month || "";
+  } else if (rangeChanged || !months.includes(miniCalMonth)) {
+    miniCalMonth = months[0];
+  }
+  syncDateStrip();
+  if (!miniCalMonth) return;
+  const summary = await fetchMiniCalSummary(miniCalMonth);
+  if (summary) renderMiniCalendar(summary);
+}
+
+async function shiftMiniCalendar(delta) {
+  const idx = miniCalMonths.indexOf(miniCalMonth);
+  const nextIdx = idx + delta;
+  if (idx === -1 || nextIdx < 0 || nextIdx >= miniCalMonths.length) return;
+  miniCalMonth = miniCalMonths[nextIdx];
+  syncDateStrip();
+  const summary = await fetchMiniCalSummary(miniCalMonth);
+  if (summary) renderMiniCalendar(summary);
+}
+
+function renderMiniCalendar(summary) {
+  const calendar = $("mini-calendar");
+  if (!calendar || !summary) return;
+  calendar.replaceChildren();
+  ["日", "一", "二", "三", "四", "五", "六"].forEach((label) => {
+    const cell = document.createElement("div");
+    cell.className = "weekday";
+    cell.textContent = label;
+    calendar.append(cell);
   });
-  host.append(list);
+  const [year, month] = summary.month.split("-").map(Number);
+  const lead = new Date(year, month - 1, 1).getDay();
+  for (let i = 0; i < lead; i += 1) {
+    const pad = document.createElement("div");
+    pad.className = "day-pad";
+    calendar.append(pad);
+  }
+  const today = new Date();
+  const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  const maxSpend = Math.max(0, ...summary.days.map((d) => d.spending_cents || 0));
+  summary.days.forEach((day) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "day";
+    if (day.count) button.classList.add("has-tx");
+    if (day.date === state.selectedDate) button.classList.add("is-selected");
+    if (day.date === todayKey) button.classList.add("is-today");
+    const spend = day.spending_cents || 0;
+    if (spend > 0 && maxSpend > 0) {
+      const ratio = spend / maxSpend;
+      if (ratio >= 0.6) button.classList.add("spend-high");
+      else if (ratio >= 0.25) button.classList.add("spend-mid");
+      else button.classList.add("spend-low");
+    }
+    let ariaLabel = day.date;
+    if (spend > 0) ariaLabel += `，支出 ${yuan(spend)} 元`;
+    button.setAttribute("aria-label", ariaLabel);
+    const num = document.createElement("span");
+    num.className = "num";
+    num.textContent = String(day.day);
+    button.append(num);
+    if (spend > 0) {
+      const amount = document.createElement("span");
+      amount.className = "mini-spend";
+      amount.textContent = yuan(spend);
+      button.append(amount);
+    }
+    button.addEventListener("click", () => {
+      openDayDialog(day.date);
+    });
+    calendar.append(button);
+  });
+}
+
+let dayDialogDate = null;
+let dayDialogDirty = false;
+
+function daySpendingFromSummary(date) {
+  const month = (date || "").slice(0, 7);
+  const cached = miniCalSummaryCache.get(month) || (state.summary && state.summary.month === month ? state.summary : null);
+  if (!cached || !Array.isArray(cached.days)) return 0;
+  const match = cached.days.find((item) => item.date === date);
+  return match ? (match.spending_cents || 0) : 0;
+}
+
+async function loadDayDialog(date) {
+  const title = $("day-dialog-title");
+  const meta = $("day-dialog-meta");
+  const notice = $("day-dialog-notice");
+  const body = $("day-dialog-body");
+  if (!title || !meta || !body) return;
+  title.textContent = date;
+  if (notice) {
+    notice.hidden = true;
+    notice.textContent = "";
+  }
+  const month = (date || "").slice(0, 7);
+  if (month && !miniCalSummaryCache.has(month) && !(state.summary && state.summary.month === month)) {
+    await fetchMiniCalSummary(month);
+  }
+  const spend = daySpendingFromSummary(date);
+  meta.textContent = `当天支出合计 ${yuan(spend, true)} 元（净支出，已扣确认退款，与日历格子口径一致；列表显示原始金额并标注退款）`;
+  body.innerHTML = `<p class="empty">正在加载当天账单…</p>`;
+  try {
+    const response = await fetch(`/api/transactions?start=${date}&end=${date}&direction=all`);
+    if (!response.ok) {
+      body.textContent = await readError(response);
+      return;
+    }
+    const data = await response.json();
+    if (data.transactions.some((tx) => tx.direction === "out")) await loadLedgerSubcategories();
+    if (!data.transactions.length) {
+      body.innerHTML = `<p class="empty">这一天没有导入的账单。</p>`;
+      return;
+    }
+    body.replaceChildren(transactionList(data.transactions, { showDate: false, editable: true, inDayDialog: true }));
+  } catch (_err) {
+    body.textContent = "加载当天账单失败，请确认本机服务还在运行。";
+  }
+}
+
+async function openDayDialog(date) {
+  const dialog = $("day-dialog");
+  if (!dialog) return;
+  dayDialogDate = date;
+  dayDialogDirty = false;
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  document.body.classList.add("dialog-open");
+  await loadDayDialog(date);
+}
+
+function wireDayDialog() {
+  const dialog = $("day-dialog");
+  const closeBtn = $("day-dialog-close");
+  if (!dialog) return;
+  if (closeBtn) closeBtn.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  dialog.addEventListener("close", () => {
+    document.body.classList.remove("dialog-open");
+    const shouldRefresh = dayDialogDirty;
+    dayDialogDirty = false;
+    dayDialogDate = null;
+    if (shouldRefresh) loadFilteredTransactions();
+  });
+}
+
+function wireDateStrip() {
+  const prevBtn = $("mini-cal-prev");
+  const nextBtn = $("mini-cal-next");
+  if (prevBtn) prevBtn.addEventListener("click", () => shiftMiniCalendar(-1));
+  if (nextBtn) nextBtn.addEventListener("click", () => shiftMiniCalendar(1));
+  wireDayDialog();
 }
 
 async function selectDay(date) {
   state.selectedDate = date;
-  if (state.summary) renderCalendar(state.summary);
+  syncDateStrip();
+  if (state.summary) {
+    renderCalendar(state.summary);
+    renderMiniCalendar(state.summary);
+  }
   if (state.chartMode === "trend") renderChart();
-  const response = await fetch(`/api/days/${date}`);
-  if (!response.ok) {
-    $("day-title").textContent = await readError(response);
-    $("day-list").replaceChildren();
-    return;
-  }
-  renderDay(await response.json());
-}
-
-function renderDay(data) {
-  let title = data.date;
-  if (data.spending_cents > 0) {
-    title += ` · 支出 ${yuan(data.spending_cents)}`;
-  }
-  if (data.side_income_cents > 0) {
-    title += ` · 外快 ${yuan(data.side_income_cents)}`;
-  }
-  $("day-title").textContent = title;
-  const host = $("day-list");
-  if (!data.transactions.length) {
-    host.innerHTML = `<p class="empty">这一天没有导入的流水。</p>`;
-    return;
-  }
-  const open = data.transactions.filter((tx) => !tx.folded);
-  const folded = data.transactions.filter((tx) => tx.folded);
-  host.replaceChildren(transactionList(open));
-  if (folded.length) {
-    const details = document.createElement("details");
-    details.className = "folded";
-    const summary = document.createElement("summary");
-    summary.textContent = `已抵消的退款 ${folded.length} 笔`;
-    details.append(summary, transactionList(folded));
-    host.append(details);
-  }
+  setHomeTab("ledger");
+  await loadFilteredTransactions();
 }
 
 function transactionList(items, options) {
@@ -531,21 +679,401 @@ function transactionItem(tx, options) {
   } else if (tx.platform_category && tx.direction === "out") {
     tags.append(tag(`账单分类：${tx.platform_category}`));
   }
-  if (tx.income_bucket && tx.direction !== "out") {
+  if (tx.income_category && tx.direction === "in") {
+    // Income list under the category filter: show the category it is counted in.
+    if (tx.income_bucket_origin === "confirmed") {
+      tags.append(tag(tx.income_category));
+    } else {
+      tags.append(tag(tx.income_bucket ? `待定 · 建议：${tx.income_bucket}` : "待定"));
+    }
+  } else if (tx.income_bucket && tx.direction !== "out") {
     const prefix = tx.income_bucket_origin === "confirmed" ? "" : "建议：";
     tags.append(tag(`${prefix}${tx.income_bucket}`));
   }
+  let pendingRefund = null;
+  const isOffsetRefund = tx.direction === "in" && (tx.refund_status === "confirmed" || tx.refund_status === "partial");
   if (tx.cross_platform) tags.append(tag("可能与另一平台重复", "flag"));
-  if (tx.refund_status === "partial") tags.append(tag(`已确认部分退款 ${yuan(tx.refund_offset_cents)}`, "refund"));
-  else if (tx.refund_pending) tags.append(refundReviewLink(tx));
+  if (isOffsetRefund) tags.append(tag("退款 / 已冲减", "refund"));
+  else if (tx.refund_status === "partial") tags.append(tag(`已确认部分退款 ${yuan(tx.refund_offset_cents)}`, "refund"));
+  else if (tx.refund_pending) pendingRefund = refundReviewLink(tx);
   if (!tx.counts_as_spending && tx.direction === "out") tags.append(tag("未计入"));
-  body.append(who, desc, tags);
+  body.append(who, desc);
+  if (tx.user_note) {
+    const noteLine = document.createElement("div");
+    noteLine.className = "row-note-text";
+    noteLine.textContent = `备注：${tx.user_note}`;
+    body.append(noteLine);
+  }
+  const tagsRow = document.createElement("div");
+  tagsRow.className = "tags-row";
+  tagsRow.append(tags);
+  body.append(tagsRow);
+  const rowActions = document.createElement("div");
+  rowActions.className = "row-actions";
   const money = document.createElement("div");
   money.className = `money ${tx.direction === "in" ? "in" : "out"}`;
-  const useNet = Boolean(options && options.showNet) && tx.net_cents != null && tx.net_cents !== tx.amount_cents;
-  money.textContent = yuan(useNet ? tx.net_cents : tx.amount_cents);
+  money.textContent = yuan(tx.amount_cents);
+  if (tx.direction === "out" && tx.refund_offset_cents > 0) {
+    const isFullRefund = tx.refund_offset_cents >= tx.amount_cents;
+    const refundNote = document.createElement("span");
+    refundNote.className = "meta";
+    refundNote.textContent = isFullRefund ? "（已退款）" : `（退款 ¥${yuan(tx.refund_offset_cents)}）`;
+    money.append(refundNote);
+  }
+  if (options && options.editable && (tx.direction === "in" || tx.direction === "out")) {
+    const control = rowCategoryToggle(tx, options);
+    const noteControl = rowNoteToggle(tx, options);
+    rowActions.append(control.toggle, noteControl.toggle);
+    body.append(control.editor);
+    body.append(noteControl.editor);
+  }
+  // 「退款待确认」 stays at the far right of the tag row, after 「改分类」 and 「备注」.
+  if (pendingRefund) rowActions.append(pendingRefund);
+  if (rowActions.childElementCount) tagsRow.append(rowActions);
   li.append(time, body, money);
   return li;
+}
+
+// 账单明细 row editors. They reuse the review endpoints, so the saving rules
+// (validation, merchant rules, whitelist) stay the same as on 待审核.
+let ledgerSubcategories = null;
+
+async function loadLedgerSubcategories() {
+  if (ledgerSubcategories) return;
+  try {
+    const response = await fetch(`/api/review?month=${state.month}&queue=category`);
+    if (response.ok) ledgerSubcategories = (await response.json()).subcategories || [];
+  } catch (_err) {
+    ledgerSubcategories = null;
+  }
+}
+
+async function saveRowCategory(url, payload, actions, options) {
+  const inDayDialog = Boolean(options && options.inDayDialog);
+  const controls = [...actions.querySelectorAll("button, select, input")];
+  controls.forEach((node) => { node.disabled = true; });
+  const notice = $("filter-notice");
+  let result = {};
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      const message = await readError(response);
+      controls.forEach((node) => { node.disabled = false; });
+      if (inDayDialog) {
+        window.alert(message);
+      } else {
+        notice.hidden = false;
+        notice.className = "banner err";
+        notice.textContent = message;
+      }
+      return;
+    }
+    result = await response.json().catch(() => ({}));
+  } catch (_err) {
+    controls.forEach((node) => { node.disabled = false; });
+    const message = "没有连上本机服务，请确认工作台还在运行。";
+    if (inDayDialog) {
+      window.alert(message);
+    } else {
+      notice.hidden = false;
+      notice.className = "banner err";
+      notice.textContent = message;
+    }
+    return;
+  }
+  let feedback = "";
+  if (url === "/api/review/category") {
+    const merchant = (result && result.remembered_merchant) || "";
+    const total = Number((result && result.updated_count) || 1);
+    const extra = Math.max(0, total - 1);
+    if (payload.remember === false) {
+      feedback = "已保存该笔支出分类（仅改本笔，未记住商家）。";
+    } else if (merchant && extra > 0) {
+      feedback = `已记住「${merchant}」分类，同时确认了另外 ${extra} 笔同商家账单。`;
+    } else if (merchant) {
+      feedback = `已记住「${merchant}」分类。`;
+    } else {
+      feedback = "已保存该笔支出分类。";
+    }
+  } else {
+    feedback = "已更新该笔收入分类（仅改单笔，不记住商家）。";
+  }
+  // A saved expense may add a custom小类, so reload the dropdown options.
+  ledgerSubcategories = null;
+  miniCalSummaryCache.clear();
+  const summary = await refreshChrome();
+  if (summary) renderHome(summary);
+  if (miniCalMonth && miniCalMonth !== state.month) {
+    const miniSummary = await fetchMiniCalSummary(miniCalMonth);
+    if (miniSummary) renderMiniCalendar(miniSummary);
+    syncDateStrip();
+  }
+  if (inDayDialog && dayDialogDate) {
+    dayDialogDirty = true;
+    await loadDayDialog(dayDialogDate);
+    const dialogNotice = $("day-dialog-notice");
+    if (dialogNotice) {
+      dialogNotice.hidden = false;
+      dialogNotice.className = "banner ok";
+      dialogNotice.textContent = feedback;
+    }
+    return;
+  }
+  await loadFilteredTransactions();
+  if (notice) {
+    notice.hidden = false;
+    notice.className = "banner ok";
+    notice.textContent = feedback;
+  }
+}
+
+function rowNoteToggle(tx, options) {
+  const hasNote = Boolean(tx.user_note);
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = hasNote ? "tag row-edit-toggle has-note" : "tag row-edit-toggle";
+  const closedLabel = hasNote ? "改备注" : "备注";
+  toggle.textContent = closedLabel;
+  toggle.setAttribute("aria-expanded", "false");
+  const editor = rowNoteEditor(tx, options);
+  editor.hidden = true;
+  toggle.addEventListener("click", () => {
+    const opening = editor.hidden;
+    editor.hidden = !opening;
+    toggle.setAttribute("aria-expanded", opening ? "true" : "false");
+    toggle.textContent = opening ? "收起" : closedLabel;
+  });
+  return { toggle, editor };
+}
+
+function rowNoteEditor(tx, options) {
+  const wrap = document.createElement("div");
+  wrap.className = "row-note-editor";
+  wrap.dataset.rowEdit = "note";
+  if (tx.remark) {
+    const raw = document.createElement("p");
+    raw.className = "fine row-raw-remark";
+    raw.textContent = `原始备注：${tx.remark}`;
+    wrap.append(raw);
+  }
+  const actions = document.createElement("div");
+  actions.className = "actions row-edit";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "row-note-input";
+  input.maxLength = 500;
+  input.placeholder = "添加备注（不改原始账单备注）";
+  input.setAttribute("aria-label", "账单备注");
+  input.value = tx.user_note || "";
+
+  const save = document.createElement("button");
+  save.type = "button";
+  save.textContent = "保存备注";
+  save.addEventListener("click", () => saveRowNote(tx.id, input.value, actions, options));
+
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "quiet";
+  clear.textContent = "清空";
+  clear.disabled = !(tx.user_note || input.value);
+  input.addEventListener("input", () => {
+    clear.disabled = !(tx.user_note || input.value);
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      saveRowNote(tx.id, input.value, actions, options);
+    }
+  });
+  clear.addEventListener("click", () => saveRowNote(tx.id, "", actions, options));
+
+  actions.append(input, save, clear);
+  wrap.append(actions);
+  return wrap;
+}
+
+async function saveRowNote(txId, userNote, actions, options) {
+  const inDayDialog = Boolean(options && options.inDayDialog);
+  const controls = [...actions.querySelectorAll("button, input")];
+  controls.forEach((node) => { node.disabled = true; });
+  const notice = $("filter-notice");
+  try {
+    const response = await fetch("/api/transactions/note", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tx_id: txId, user_note: userNote }),
+    });
+    if (!response.ok) {
+      const message = await readError(response);
+      controls.forEach((node) => { node.disabled = false; });
+      if (inDayDialog) {
+        window.alert(message);
+      } else {
+        notice.hidden = false;
+        notice.className = "banner err";
+        notice.textContent = message;
+      }
+      return;
+    }
+  } catch (_err) {
+    controls.forEach((node) => { node.disabled = false; });
+    const message = "没有连上本机服务，请确认工作台还在运行。";
+    if (inDayDialog) {
+      window.alert(message);
+    } else {
+      notice.hidden = false;
+      notice.className = "banner err";
+      notice.textContent = message;
+    }
+    return;
+  }
+  if (inDayDialog && dayDialogDate) {
+    dayDialogDirty = true;
+    await loadDayDialog(dayDialogDate);
+    return;
+  }
+  await loadFilteredTransactions();
+}
+
+function rowCategoryToggle(tx, options) {
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "tag row-edit-toggle";
+  toggle.textContent = "改分类";
+  toggle.setAttribute("aria-expanded", "false");
+  const editor = tx.direction === "in" ? rowIncomeEditor(tx, options) : rowExpenseEditor(tx, options);
+  editor.hidden = true;
+  toggle.addEventListener("click", () => {
+    const opening = editor.hidden;
+    editor.hidden = !opening;
+    toggle.setAttribute("aria-expanded", opening ? "true" : "false");
+    toggle.textContent = opening ? "收起" : "改分类";
+  });
+  return { toggle, editor };
+}
+
+function rowIncomeEditor(tx, options) {
+  const actions = document.createElement("div");
+  actions.className = "actions row-edit";
+  actions.dataset.rowEdit = "income";
+  ["人情往来", "退款或AA冲减", "外快", "生活费", "余额宝收入", "内部转账/还款"].forEach((bucket) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = bucket;
+    if (tx.income_bucket_origin === "confirmed" && tx.income_bucket === bucket) {
+      button.className = "is-current";
+      button.setAttribute("aria-pressed", "true");
+    }
+    // No whitelist here: a row change only touches this one bill.
+    button.addEventListener("click", () => saveRowCategory("/api/review/income", {
+      tx_id: tx.id,
+      bucket,
+      whitelist: false,
+    }, actions, options));
+    actions.append(button);
+  });
+  return actions;
+}
+
+function rowExpenseEditor(tx, options) {
+  const actions = document.createElement("div");
+  actions.className = "actions row-edit";
+  actions.dataset.rowEdit = "expense";
+  const major = document.createElement("select");
+  major.setAttribute("aria-label", "大类");
+  const blankMajor = document.createElement("option");
+  blankMajor.value = "";
+  blankMajor.textContent = "请选择大类";
+  major.append(blankMajor);
+  ["衣", "食", "住", "行", "其他"].forEach((name) => {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    major.append(option);
+  });
+  const sub = document.createElement("select");
+  sub.setAttribute("aria-label", "小类");
+  const custom = document.createElement("input");
+  custom.type = "text";
+  custom.maxLength = 30;
+  custom.placeholder = "自己输入小类，不填则记为其他";
+  custom.hidden = true;
+  const save = document.createElement("button");
+  save.type = "button";
+  save.textContent = "保存分类";
+  const chosenSubcategory = () => {
+    if (sub.value === "其他") {
+      const typed = custom.value.trim();
+      return typed || "其他";
+    }
+    return sub.value;
+  };
+  const syncSaveState = () => {
+    save.disabled = !(major.value && sub.value);
+    custom.hidden = sub.value !== "其他";
+  };
+  const fillSubs = () => {
+    sub.replaceChildren();
+    if (!major.value) {
+      const blankSub = document.createElement("option");
+      blankSub.value = "";
+      blankSub.textContent = "先选大类";
+      sub.append(blankSub);
+      syncSaveState();
+      return;
+    }
+    const seen = new Set();
+    (ledgerSubcategories || []).filter((entry) => entry.major === major.value).forEach((entry) => {
+      if (seen.has(entry.name)) return;
+      seen.add(entry.name);
+      const option = document.createElement("option");
+      option.value = entry.name;
+      option.textContent = entry.name;
+      sub.append(option);
+    });
+    if (!seen.has("其他")) {
+      const option = document.createElement("option");
+      option.value = "其他";
+      option.textContent = "其他";
+      sub.append(option);
+    }
+    syncSaveState();
+  };
+  major.addEventListener("change", () => {
+    custom.value = "";
+    fillSubs();
+  });
+  sub.addEventListener("change", syncSaveState);
+  if (tx.category) major.value = tx.category;
+  fillSubs();
+  if (tx.subcategory) {
+    const known = [...sub.options].some((option) => option.value === tx.subcategory);
+    if (known) {
+      sub.value = tx.subcategory;
+    } else {
+      sub.value = "其他";
+      custom.value = tx.subcategory;
+    }
+  }
+  syncSaveState();
+  const rememberLabel = document.createElement("label");
+  rememberLabel.className = "fine";
+  const rememberBox = document.createElement("input");
+  rememberBox.type = "checkbox";
+  rememberBox.checked = true;
+  rememberLabel.append(rememberBox, document.createTextNode(" 记住该商家分类"));
+  save.addEventListener("click", () => saveRowCategory("/api/review/category", {
+    tx_id: tx.id,
+    category: major.value,
+    subcategory: chosenSubcategory(),
+    remember: rememberBox.checked,
+  }, actions, options));
+  actions.append(major, sub, custom, rememberLabel, save);
+  return actions;
 }
 
 function tag(text, kind) {
@@ -589,7 +1117,7 @@ async function loadReview() {
     empty.textContent = {
       refund: "这个月没有待确认的退款。",
       category: "这个月的支出都确认过分类了。",
-      side: "这个月没有待确认的收入或中性流水。",
+      side: "这个月没有待确认的收入。",
     }[queue];
     host.append(empty);
     return;
@@ -1012,7 +1540,11 @@ function wireMail() {
       }
       const data = await response.json();
       result.className = "banner ok";
-      result.textContent = `看到 ${data.seen_messages} 封相关邮件，新附件 ${data.new_attachments} 个。`;
+      result.textContent = `看到 ${data.seen_messages} 封相关邮件，新附件 ${data.new_attachments} 个。 `;
+      const link = document.createElement("a");
+      link.href = `/import?month=${state.month}`;
+      link.textContent = "前往导入页查看附件";
+      result.append(link);
     } catch (_err) {
       result.className = "banner err";
       result.textContent = "扫描没有完成。请确认本机服务还在运行。";
@@ -1082,7 +1614,24 @@ function wireImport() {
       link.href = `/?month=${month}`;
       link.textContent = "回到这个月";
       result.append(link);
-      refreshChrome();
+      const chromeSummary = await refreshChrome();
+      let reviewSummary = chromeSummary;
+      if (month !== state.month) {
+        try {
+          const sumResp = await fetch(`/api/summary?month=${month}`);
+          if (sumResp.ok) reviewSummary = await sumResp.json();
+        } catch (_err) {
+          reviewSummary = null;
+        }
+      }
+      const reviewTotal = reviewSummary && reviewSummary.review ? Number(reviewSummary.review.total || 0) : 0;
+      if (reviewTotal > 0) {
+        result.append(" · ");
+        const reviewLink = document.createElement("a");
+        reviewLink.href = `/review?month=${month}&queue=refund`;
+        reviewLink.textContent = `去待审核（${reviewTotal}）`;
+        result.append(reviewLink);
+      }
     } catch (_err) {
       result.hidden = false;
       result.className = "banner err";
@@ -1137,6 +1686,10 @@ function wireChrome() {
   const quitBtn = $("quit-btn");
   if (quitBtn) quitBtn.addEventListener("click", quitWorkbench);
   wireMonthPicker();
+  wireExportDialog();
+  wireHomeTabs();
+  wireDateStrip();
+  wireLedgerFilter();
   $("mode-donut").addEventListener("click", () => {
     state.chartMode = "donut";
     $("drill").value = "";
@@ -1177,73 +1730,377 @@ async function boot() {
       renderTotals(summary);
     }
   }
+  if (location.pathname === "/") await loadFilteredTransactions();
   if (location.pathname === "/review") await loadReview();
   if (location.pathname === "/import") await loadMailList();
   if (location.pathname === "/settings") await loadMailSettings();
   if (location.pathname === "/orders") await loadOrders();
 }
 
-let monthPickerYear = null;
+const WHEEL_ITEM = 40;
+let wheelYears = [];
+let wheelYearIndex = 0;
+let wheelMonthIndex = 0;
 
 function availableMonthSet() {
   const months = (state.summary && state.summary.available_months) || [];
   return new Set(months);
 }
 
-function renderMonthGrid() {
-  const grid = $("month-grid");
-  const title = $("month-dialog-title");
-  if (!grid || monthPickerYear == null) return;
-  title.textContent = `${monthPickerYear}年`;
-  const have = availableMonthSet();
-  grid.replaceChildren();
-  for (let mon = 1; mon <= 12; mon += 1) {
-    const key = `${monthPickerYear}-${String(mon).padStart(2, "0")}`;
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "month-cell";
-    if (key === state.month) button.classList.add("is-selected");
-    if (have.has(key)) button.classList.add("has-data");
-    button.textContent = `${mon}月`;
-    if (have.has(key)) {
-      const dot = document.createElement("i");
-      dot.className = "month-dot";
-      dot.setAttribute("aria-hidden", "true");
-      button.append(dot);
-    }
-    button.setAttribute("aria-label", `${monthPickerYear}年${mon}月${have.has(key) ? "，已有账单" : ""}`);
-    button.addEventListener("click", () => {
-      const url = new URL(location.href);
-      url.searchParams.set("month", key);
-      location.href = url.pathname + url.search;
-    });
-    grid.append(button);
+function wheelYearsFor(selectedYear) {
+  const years = new Set([selectedYear]);
+  availableMonthSet().forEach((month) => {
+    const year = Number(String(month).slice(0, 4));
+    if (Number.isFinite(year)) years.add(year);
+  });
+  const sorted = [...years].sort((a, b) => a - b);
+  const list = [];
+  for (let year = sorted[0]; year <= sorted[sorted.length - 1]; year += 1) list.push(year);
+  return list;
+}
+
+function wheelItem(text, value, hasData, label) {
+  const item = document.createElement("div");
+  item.className = "month-wheel-item";
+  item.setAttribute("role", "option");
+  item.dataset.value = String(value);
+  const textEl = document.createElement("span");
+  textEl.className = "month-wheel-text";
+  textEl.textContent = text;
+  item.append(textEl);
+  if (hasData) {
+    item.classList.add("has-data");
+    const dot = document.createElement("i");
+    dot.className = "month-dot";
+    dot.setAttribute("aria-hidden", "true");
+    textEl.append(dot);
   }
+  item.setAttribute("aria-label", label);
+  return item;
+}
+
+function wheelSpacers(col) {
+  const top = document.createElement("div");
+  const bottom = document.createElement("div");
+  top.className = bottom.className = "month-wheel-spacer";
+  top.setAttribute("aria-hidden", "true");
+  bottom.setAttribute("aria-hidden", "true");
+  col.append(top);
+  return bottom;
+}
+
+function renderYearWheel() {
+  const col = $("month-wheel-year");
+  const have = availableMonthSet();
+  col.replaceChildren();
+  const bottom = wheelSpacers(col);
+  wheelYears.forEach((year) => {
+    const hasData = [...have].some((month) => String(month).startsWith(year + "-"));
+    col.append(wheelItem(year + "年", year, hasData, year + "年" + (hasData ? "，已有账单" : "")));
+  });
+  col.append(bottom);
+}
+
+function renderMonthWheel() {
+  const col = $("month-wheel-month");
+  const have = availableMonthSet();
+  const year = wheelYears[wheelYearIndex];
+  col.replaceChildren();
+  const bottom = wheelSpacers(col);
+  for (let mon = 1; mon <= 12; mon += 1) {
+    const key = year + "-" + String(mon).padStart(2, "0");
+    col.append(wheelItem(mon + "月", mon, have.has(key), year + "年" + mon + "月" + (have.has(key) ? "，已有账单" : "")));
+  }
+  col.append(bottom);
+}
+
+function wheelCount(col) {
+  return col.querySelectorAll(".month-wheel-item").length;
+}
+
+function wheelIndexOf(col) {
+  const count = wheelCount(col);
+  return Math.max(0, Math.min(count - 1, Math.round(col.scrollTop / WHEEL_ITEM)));
+}
+
+// 正在播放的切换动画。动画期间以目标格为准，连续滚动时从目标格接着算，不会因为停在半路而算错
+const wheelAnims = new WeakMap();
+
+function wheelBaseIndex(col) {
+  const anim = wheelAnims.get(col);
+  return anim ? anim.index : wheelIndexOf(col);
+}
+
+function stopWheelAnim(col, finish) {
+  const anim = wheelAnims.get(col);
+  if (!anim) return;
+  cancelAnimationFrame(anim.raf);
+  wheelAnims.delete(col);
+  // finish：直接落到动画的目标格，确认时不会停在两格之间
+  if (finish) col.scrollTop = anim.index * WHEEL_ITEM;
+  col.style.scrollSnapType = "";
+}
+
+// 浏览器自带的 smooth 滚动在只走一格（40px）时太短：WebKit 里几乎是直接跳过去。
+// 这里自己按时间滑动，时长随距离略增，一格约 260ms。动画期间暂时关掉吸附，否则中途位置会被吸到格子上。
+function animateWheelTo(col, index) {
+  const from = col.scrollTop;
+  const to = index * WHEEL_ITEM;
+  const distance = Math.abs(to - from);
+  stopWheelAnim(col);
+  if (distance < 0.5) {
+    col.scrollTop = to;
+    return;
+  }
+  const duration = Math.min(420, 220 + distance * 1);
+  const anim = { index, raf: 0 };
+  wheelAnims.set(col, anim);
+  col.style.scrollSnapType = "none";
+  const t0 = performance.now();
+  const step = (now) => {
+    if (wheelAnims.get(col) !== anim) return;
+    const t = Math.min(1, (now - t0) / duration);
+    const eased = 1 - Math.pow(1 - t, 3);
+    col.scrollTop = from + (to - from) * eased;
+    if (t < 1) {
+      anim.raf = requestAnimationFrame(step);
+      return;
+    }
+    col.scrollTop = to;
+    wheelAnims.delete(col);
+    col.style.scrollSnapType = "";
+  };
+  anim.raf = requestAnimationFrame(step);
+}
+
+function markWheelSelection(col, index) {
+  col.querySelectorAll(".month-wheel-item").forEach((item, i) => {
+    item.classList.toggle("is-centered", i === index);
+    item.setAttribute("aria-selected", i === index ? "true" : "false");
+  });
+}
+
+function scrollWheelTo(col, index, smooth) {
+  if (smooth) animateWheelTo(col, index);
+  else {
+    stopWheelAnim(col);
+    col.scrollTo({ top: index * WHEEL_ITEM, behavior: "auto" });
+  }
+  markWheelSelection(col, index);
+}
+
+function onYearWheelSettled() {
+  const col = $("month-wheel-year");
+  // 动画中途触发时按动画的目标格算；动画结束后不一定再有滚动事件，所以这里不能直接跳过
+  const index = wheelBaseIndex(col);
+  markWheelSelection(col, index);
+  if (index !== wheelYearIndex) {
+    wheelYearIndex = index;
+    renderMonthWheel();
+    scrollWheelTo($("month-wheel-month"), wheelMonthIndex, false);
+  }
+}
+
+function onMonthWheelSettled() {
+  const col = $("month-wheel-month");
+  wheelMonthIndex = wheelBaseIndex(col);
+  markWheelSelection(col, wheelMonthIndex);
+}
+
+function wireWheelColumn(col, onSettled) {
+  let timer = null;
+  // 手指或鼠标按下列时，停下正在播放的动画，之后照常跟手滚动
+  col.addEventListener("pointerdown", () => stopWheelAnim(col), { passive: true });
+  col.addEventListener("scroll", () => {
+    markWheelSelection(col, wheelIndexOf(col));
+    clearTimeout(timer);
+    timer = setTimeout(onSettled, 90);
+  }, { passive: true });
+  col.addEventListener("scrollend", () => {
+    clearTimeout(timer);
+    onSettled();
+  });
+  // 鼠标滚轮 / 触控板：累计一小段后只走一格，避免一格滚轮跳过好几年
+  let wheelAccum = 0;
+  let wheelLocked = false;
+  col.addEventListener("wheel", (event) => {
+    if (event.ctrlKey) return;
+    event.preventDefault();
+    if (wheelLocked) return;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? col.clientHeight : 1;
+    wheelAccum += event.deltaY * unit;
+    if (Math.abs(wheelAccum) < 30) return;
+    const dir = wheelAccum > 0 ? 1 : -1;
+    wheelAccum = 0;
+    wheelLocked = true;
+    setTimeout(() => { wheelLocked = false; wheelAccum = 0; }, 140);
+    const next = wheelBaseIndex(col) + dir;
+    scrollWheelTo(col, Math.max(0, Math.min(wheelCount(col) - 1, next)), true);
+  }, { passive: false });
+  col.addEventListener("click", (event) => {
+    const item = event.target.closest(".month-wheel-item");
+    if (!item) return;
+    const index = [...col.querySelectorAll(".month-wheel-item")].indexOf(item);
+    scrollWheelTo(col, index, true);
+  });
+  col.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const next = wheelBaseIndex(col) + (event.key === "ArrowDown" ? 1 : -1);
+    scrollWheelTo(col, Math.max(0, Math.min(wheelCount(col) - 1, next)), true);
+  });
+}
+
+function openMonthWheel() {
+  const dialog = $("month-dialog");
+  const selected = state.month || currentMonth();
+  const [yearText, monText] = selected.split("-");
+  const selectedYear = Number(yearText);
+  wheelYears = wheelYearsFor(Number.isFinite(selectedYear) ? selectedYear : new Date().getFullYear());
+  wheelYearIndex = Math.max(0, wheelYears.indexOf(selectedYear));
+  wheelMonthIndex = Math.max(0, Math.min(11, (Number(monText) || 1) - 1));
+  renderYearWheel();
+  renderMonthWheel();
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+  document.body.classList.add("dialog-open");
+  $("month-button").setAttribute("aria-expanded", "true");
+  scrollWheelTo($("month-wheel-year"), wheelYearIndex, false);
+  scrollWheelTo($("month-wheel-month"), wheelMonthIndex, false);
+}
+
+function confirmMonthWheel() {
+  const dialog = $("month-dialog");
+  stopWheelAnim($("month-wheel-year"), true);
+  stopWheelAnim($("month-wheel-month"), true);
+  onYearWheelSettled();
+  onMonthWheelSettled();
+  const year = wheelYears[wheelYearIndex];
+  const key = year + "-" + String(wheelMonthIndex + 1).padStart(2, "0");
+  dialog.close();
+  if (key === state.month) return;
+  const url = new URL(location.href);
+  url.searchParams.set("month", key);
+  location.href = url.pathname + url.search;
+}
+
+function currentFilterBounds() {
+  const anchor = state.month || currentMonth();
+  if (state.selectedDate) return { start: state.selectedDate, end: state.selectedDate };
+  if (state.filter.preset === "custom" && state.filter.start && state.filter.end) {
+    return { start: state.filter.start, end: state.filter.end };
+  }
+  return rangeForPreset(state.filter.preset, anchor);
+}
+
+function wireExportDialog() {
+  const btn = $("export-btn");
+  const dialog = $("export-dialog");
+  if (!btn || !dialog) return;
+  const customBox = $("export-custom-dates");
+  const startInput = $("export-start");
+  const endInput = $("export-end");
+  const errorNode = $("export-error");
+  const scopeRadios = [...dialog.querySelectorAll('input[name="export-scope"]')];
+  const syncCustomVisibility = () => {
+    const picked = scopeRadios.find((r) => r.checked);
+    if (customBox) customBox.hidden = !(picked && picked.value === "custom");
+  };
+  scopeRadios.forEach((radio) => radio.addEventListener("change", syncCustomVisibility));
+  const openDialog = () => {
+    if (errorNode) {
+      errorNode.hidden = true;
+      errorNode.textContent = "";
+    }
+    const monthHint = $("export-month-hint");
+    if (monthHint) monthHint.textContent = `（${state.month || currentMonth()}）`;
+    const bounds = currentFilterBounds();
+    const currentHint = $("export-current-hint");
+    if (currentHint) {
+      const dirLabel = state.filter.direction === "in" ? "收入" : state.filter.direction === "out" ? "支出" : "全部";
+      currentHint.textContent = `（${bounds.start} 至 ${bounds.end}，${dirLabel}）`;
+    }
+    if (startInput && !startInput.value) startInput.value = bounds.start;
+    if (endInput && !endInput.value) endInput.value = bounds.end;
+    syncCustomVisibility();
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    document.body.classList.add("dialog-open");
+  };
+  btn.addEventListener("click", openDialog);
+  $("export-cancel").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  dialog.addEventListener("close", () => {
+    document.body.classList.remove("dialog-open");
+  });
+  $("export-confirm").addEventListener("click", () => {
+    const scope = (scopeRadios.find((r) => r.checked) || {}).value || "month";
+    const formatRadio = dialog.querySelector('input[name="export-format"]:checked');
+    const format = formatRadio ? formatRadio.value : "markdown";
+    let url = "";
+    if (scope === "month") {
+      url = `/api/export/${format}?month=${state.month}`;
+    } else if (scope === "current") {
+      const bounds = currentFilterBounds();
+      const query = new URLSearchParams({
+        start: bounds.start,
+        end: bounds.end,
+        direction: state.filter.direction,
+      });
+      if (state.filter.direction === "in" && state.filter.incomeBucket) {
+        query.set("income_bucket", state.filter.incomeBucket);
+      }
+      if (state.filter.direction === "out" && state.filter.expenseCategory) {
+        query.set("expense_category", state.filter.expenseCategory);
+        if (state.filter.expenseSubcategory) {
+          query.set("expense_subcategory", state.filter.expenseSubcategory);
+        }
+      }
+      url = `/api/export/range/${format}?${query.toString()}`;
+    } else {
+      const start = startInput ? startInput.value : "";
+      const end = endInput ? endInput.value : "";
+      if (!start || !end) {
+        if (errorNode) {
+          errorNode.hidden = false;
+          errorNode.textContent = "请选择完整的开始和结束日期。";
+        }
+        return;
+      }
+      if (start > end) {
+        if (errorNode) {
+          errorNode.hidden = false;
+          errorNode.textContent = "开始日期不能晚于结束日期。";
+        }
+        return;
+      }
+      const query = new URLSearchParams({ start, end, direction: "all" });
+      url = `/api/export/range/${format}?${query.toString()}`;
+    }
+    const link = document.createElement("a");
+    link.href = url;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    dialog.close();
+  });
 }
 
 function wireMonthPicker() {
   const button = $("month-button");
   const dialog = $("month-dialog");
   if (!button || !dialog) return;
-  button.addEventListener("click", () => {
-    const year = Number((state.month || currentMonth()).slice(0, 4));
-    monthPickerYear = Number.isFinite(year) ? year : new Date().getFullYear();
-    renderMonthGrid();
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.setAttribute("open", "");
-    button.setAttribute("aria-expanded", "true");
-  });
+  button.addEventListener("click", openMonthWheel);
   dialog.addEventListener("close", () => {
+    document.body.classList.remove("dialog-open");
     button.setAttribute("aria-expanded", "false");
   });
-  $("month-prev-year").addEventListener("click", () => {
-    monthPickerYear -= 1;
-    renderMonthGrid();
-  });
-  $("month-next-year").addEventListener("click", () => {
-    monthPickerYear += 1;
-    renderMonthGrid();
-  });
+  $("month-cancel").addEventListener("click", () => dialog.close());
+  $("month-confirm").addEventListener("click", confirmMonthWheel);
+  wireWheelColumn($("month-wheel-year"), onYearWheelSettled);
+  wireWheelColumn($("month-wheel-month"), onMonthWheelSettled);
 }
 
 async function loadOrders() {
@@ -1281,8 +2138,346 @@ async function loadOrders() {
     host.innerHTML = `<p class="empty">没有订单。</p>`;
     return;
   }
-  host.replaceChildren(transactionList(data.transactions, { showDate: true, showNet: true }));
+  host.replaceChildren(transactionList(data.transactions, { showDate: true }));
 }
 
+
+function shiftMonth(ym, delta) {
+  const [year, mon] = ym.split("-").map(Number);
+  const date = new Date(year, mon - 1 + delta, 1);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function monthStartEnd(ym) {
+  const [year, mon] = ym.split("-").map(Number);
+  const lastDay = new Date(year, mon, 0).getDate();
+  return {
+    start: `${year}-${String(mon).padStart(2, "0")}-01`,
+    end: `${year}-${String(mon).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
+function rangeForPreset(preset, anchorMonth) {
+  if (preset === "prev") return monthStartEnd(shiftMonth(anchorMonth, -1));
+  if (preset === "last3") {
+    return {
+      start: monthStartEnd(shiftMonth(anchorMonth, -2)).start,
+      end: monthStartEnd(anchorMonth).end,
+    };
+  }
+  return monthStartEnd(anchorMonth);
+}
+
+function chooseExpenseCategory(bucket) {
+  // Clicking a major selects it. If one of its subcategories is selected,
+  // clicking the major goes back to the whole major. Clicking the selected
+  // major again keeps it; only 「全部支出分类」 returns to all expenses.
+  state.filter.expenseCategory = bucket;
+  state.filter.expenseSubcategory = "";
+  loadFilteredTransactions();
+}
+
+function expenseCard(label, count, cents, on, onClick, dataKey) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "total-card";
+  if (dataKey !== undefined) button.dataset.expenseCategory = dataKey;
+  if (on) button.classList.add("is-on");
+  button.setAttribute("aria-pressed", on ? "true" : "false");
+  const name = document.createElement("span");
+  name.textContent = `${label} · ${count} 笔`;
+  const amount = document.createElement("strong");
+  amount.textContent = yuan(cents, true);
+  button.append(name, amount);
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function renderExpenseCategories(data) {
+  const panel = $("expense-category-panel");
+  if (!panel) return;
+  const show = data.direction === "out" && Array.isArray(data.expense_categories);
+  panel.hidden = !show;
+  if (!show) return;
+  const categories = data.expense_categories;
+  const subs = Array.isArray(data.expense_subcategories) ? data.expense_subcategories : [];
+  const selectedMajor = state.filter.expenseCategory;
+  const selectedSub = state.filter.expenseSubcategory;
+  const total = $("expense-category-total");
+  const sum = categories.reduce((acc, item) => acc + item.cents, 0);
+  total.textContent = `支出总额 ${yuan(data.expense_total_cents, true)} 元 · 各大类合计 ${yuan(sum, true)} 元`;
+
+  // First row: 「全部支出分类」, the majors, then 「未分类」. Cards double as filters.
+  const cards = $("expense-category-totals");
+  cards.replaceChildren();
+  const allCount = categories.reduce((acc, item) => acc + item.count, 0);
+  cards.append(expenseCard("全部支出分类", allCount, data.expense_total_cents, selectedMajor === "", () => {
+    state.filter.expenseCategory = "";
+    state.filter.expenseSubcategory = "";
+    loadFilteredTransactions();
+  }, ""));
+  categories.forEach((item) => {
+    cards.append(expenseCard(item.key, item.count, item.cents, selectedMajor === item.key, () => chooseExpenseCategory(item.key), item.key));
+  });
+
+  // Second row: only after a major other than 「未分类」 is selected.
+  const block = $("expense-subcategory-block");
+  const showSubs = selectedMajor !== "" && selectedMajor !== "未分类";
+  block.hidden = !showSubs;
+  if (!showSubs) return;
+  const visibleSubs = subs.filter((item) => item.major === selectedMajor);
+  const majorItem = categories.find((item) => item.key === selectedMajor);
+  const inner = visibleSubs.reduce((acc, item) => acc + item.cents, 0);
+  $("expense-subcategory-label").textContent = `「${selectedMajor}」下的小类 · 小类合计 ${yuan(inner, true)} 元 · 该大类 ${yuan(majorItem ? majorItem.cents : 0, true)} 元`;
+
+  const subCards = $("expense-subcategory-totals");
+  subCards.replaceChildren();
+  if (!visibleSubs.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "当前时间范围这个大类下没有支出。";
+    subCards.append(empty);
+  }
+  visibleSubs.forEach((item) => {
+    const on = selectedSub !== "" && selectedMajor === item.major && selectedSub === item.key;
+    const card = expenseCard(item.label, item.count, item.cents, on, () => chooseExpenseSubcategory(item.major, item.key));
+    card.dataset.expenseSubcategory = item.key;
+    subCards.append(card);
+  });
+}
+
+function chooseExpenseSubcategory(major, subcategory) {
+  // Clicking the selected subcategory again keeps it.
+  state.filter.expenseCategory = major;
+  state.filter.expenseSubcategory = subcategory;
+  loadFilteredTransactions();
+}
+
+function chooseIncomeBucket(bucket) {
+  // Clicking the selected income category again keeps it.
+  // Only 「全部收入分类」 returns to all income.
+  state.filter.incomeBucket = bucket;
+  loadFilteredTransactions();
+}
+
+function renderIncomeCategories(data) {
+  const panel = $("income-category-panel");
+  if (!panel) return;
+  const show = data.direction === "in" && Array.isArray(data.income_categories);
+  panel.hidden = !show;
+  if (!show) return;
+  const categories = data.income_categories;
+  const total = $("income-category-total");
+  const sum = categories.reduce((acc, item) => acc + item.cents, 0);
+  total.textContent = `收入总额 ${yuan(data.income_total_cents, true)} 元 · 各类合计 ${yuan(sum, true)} 元`;
+
+  const cards = $("income-category-totals");
+  cards.replaceChildren();
+  const allCount = categories.reduce((acc, item) => acc + item.count, 0);
+  const allCard = document.createElement("button");
+  allCard.type = "button";
+  allCard.className = "total-card";
+  allCard.dataset.incomeBucket = "";
+  if (state.filter.incomeBucket === "") allCard.classList.add("is-on");
+  allCard.setAttribute("aria-pressed", state.filter.incomeBucket === "" ? "true" : "false");
+  const allName = document.createElement("span");
+  allName.textContent = `全部收入分类 · ${allCount} 笔`;
+  const allAmount = document.createElement("strong");
+  allAmount.textContent = yuan(data.income_total_cents, true);
+  allCard.append(allName, allAmount);
+  allCard.addEventListener("click", () => chooseIncomeBucket(""));
+  cards.append(allCard);
+  categories.forEach((item) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "total-card";
+    button.dataset.incomeBucket = item.key;
+    if (state.filter.incomeBucket === item.key) button.classList.add("is-on");
+    button.setAttribute("aria-pressed", state.filter.incomeBucket === item.key ? "true" : "false");
+    const name = document.createElement("span");
+    name.textContent = `${item.key} · ${item.count} 笔`;
+    const amount = document.createElement("strong");
+    amount.textContent = yuan(item.cents, true);
+    button.append(name, amount);
+    button.addEventListener("click", () => chooseIncomeBucket(item.key));
+    cards.append(button);
+  });
+}
+
+function syncFilterControls() {
+  const panel = $("ledger-panel");
+  if (!panel) return;
+  panel.querySelectorAll("[data-range]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.range === state.filter.preset ? "true" : "false");
+  });
+  panel.querySelectorAll("[data-direction]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.direction === state.filter.direction ? "true" : "false");
+  });
+  panel.querySelectorAll("[data-income-bucket]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.incomeBucket === state.filter.incomeBucket ? "true" : "false");
+  });
+  panel.querySelectorAll("[data-expense-category]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.expenseCategory === state.filter.expenseCategory ? "true" : "false");
+  });
+  const customBox = $("filter-custom-dates");
+  if (customBox) customBox.hidden = state.filter.preset !== "custom";
+  const startInput = $("filter-start");
+  const endInput = $("filter-end");
+  if (startInput && state.filter.start) startInput.value = state.filter.start;
+  if (endInput && state.filter.end) endInput.value = state.filter.end;
+}
+
+function wireLedgerFilter() {
+  const panel = $("ledger-panel");
+  if (!panel) return;
+  panel.querySelectorAll("[data-range]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.range;
+      state.selectedDate = null;
+      syncDateStrip();
+      state.filter.preset = preset;
+      if (preset === "custom") {
+        if (!state.filter.start || !state.filter.end) {
+          const fallback = rangeForPreset("month", state.month || currentMonth());
+          state.filter.start = fallback.start;
+          state.filter.end = fallback.end;
+        }
+        syncFilterControls();
+      }
+      if (state.summary) {
+        renderCalendar(state.summary);
+        renderMiniCalendar(state.summary);
+      }
+      loadFilteredTransactions();
+    });
+  });
+  panel.querySelectorAll("[data-direction]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filter.direction = btn.dataset.direction;
+      if (state.filter.direction !== "in") state.filter.incomeBucket = "";
+      if (state.filter.direction !== "out") {
+        state.filter.expenseCategory = "";
+        state.filter.expenseSubcategory = "";
+      }
+      syncFilterControls();
+      loadFilteredTransactions();
+    });
+  });
+  const onDateChange = () => {
+    state.selectedDate = null;
+    syncDateStrip();
+    state.filter.preset = "custom";
+    state.filter.start = $("filter-start").value;
+    state.filter.end = $("filter-end").value;
+    syncFilterControls();
+    if (state.summary) {
+      renderCalendar(state.summary);
+      renderMiniCalendar(state.summary);
+    }
+    loadFilteredTransactions();
+  };
+  $("filter-start").addEventListener("change", onDateChange);
+  $("filter-end").addEventListener("change", onDateChange);
+}
+
+async function loadFilteredTransactions() {
+  const panel = $("ledger-panel");
+  if (!panel) return;
+  const notice = $("filter-notice");
+  const subtotal = $("filter-subtotal");
+  const host = $("filter-list");
+  const rangeLabel = $("filter-range-label");
+  notice.hidden = true;
+  notice.className = "banner warn";
+  notice.textContent = "";
+
+  const anchor = state.month || currentMonth();
+  let start;
+  let end;
+  if (state.selectedDate) {
+    start = state.selectedDate;
+    end = state.selectedDate;
+    syncFilterControls();
+    if (rangeLabel) rangeLabel.textContent = `单日：${start}`;
+  } else {
+    if (state.filter.preset !== "custom") {
+      const computed = rangeForPreset(state.filter.preset, anchor);
+      state.filter.start = computed.start;
+      state.filter.end = computed.end;
+    }
+    syncFilterControls();
+
+    start = state.filter.start;
+    end = state.filter.end;
+    if (!start || !end) {
+      notice.hidden = false;
+      notice.textContent = "请选择完整的开始和结束日期。";
+      subtotal.textContent = "";
+      host.replaceChildren();
+      return;
+    }
+    if (start > end) {
+      const swappedStart = end;
+      const swappedEnd = start;
+      state.filter.start = swappedStart;
+      state.filter.end = swappedEnd;
+      start = swappedStart;
+      end = swappedEnd;
+      syncFilterControls();
+      notice.hidden = false;
+      notice.textContent = `开始日期晚于结束日期，已自动调整为 ${start} 至 ${end}。`;
+    }
+    if (rangeLabel) rangeLabel.textContent = `${start} 至 ${end}`;
+  }
+  await syncMiniCalendarRange(start, end);
+  const query = new URLSearchParams({
+    start,
+    end,
+    direction: state.filter.direction,
+  });
+  if (state.filter.direction === "in" && state.filter.incomeBucket) {
+    query.set("income_bucket", state.filter.incomeBucket);
+  }
+  if (state.filter.direction === "out" && state.filter.expenseCategory) {
+    query.set("expense_category", state.filter.expenseCategory);
+    if (state.filter.expenseSubcategory) {
+      query.set("expense_subcategory", state.filter.expenseSubcategory);
+    }
+  }
+  try {
+    const response = await fetch(`/api/transactions?${query.toString()}`);
+    if (!response.ok) {
+      notice.hidden = false;
+      notice.className = "banner err";
+      notice.textContent = await readError(response);
+      subtotal.textContent = "";
+      host.replaceChildren();
+      return;
+    }
+    const data = await response.json();
+    if (data.transactions.some((tx) => tx.direction === "out")) await loadLedgerSubcategories();
+    renderIncomeCategories(data);
+    renderExpenseCategories(data);
+    const prefix = `当前筛选小计（仅当前筛选口径，不影响上方总览）：共 ${data.count} 笔`;
+    if (data.direction === "in") {
+      subtotal.textContent = `${prefix} · 收入合计 ${yuan(data.in_cents, true)} 元`;
+    } else if (data.direction === "out") {
+      subtotal.textContent = `${prefix} · 支出合计 ${yuan(data.out_cents, true)} 元`;
+    } else {
+      subtotal.textContent = `${prefix} · 支出 ${yuan(data.out_cents, true)} 元 · 收入 ${yuan(data.in_cents, true)} 元`;
+    }
+    if (!data.transactions.length) {
+      host.innerHTML = `<p class="empty">当前筛选条件下没有账单。</p>`;
+      return;
+    }
+    host.replaceChildren(transactionList(data.transactions, { showDate: true, editable: true }));
+  } catch (_err) {
+    notice.hidden = false;
+    notice.className = "banner err";
+    notice.textContent = "加载账单明细失败，请确认本机服务还在运行。";
+    subtotal.textContent = "";
+    host.replaceChildren();
+  }
+}
 
 boot();
