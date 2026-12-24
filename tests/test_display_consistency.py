@@ -110,7 +110,7 @@ def test_category_orders_annotate_refund_against_net_header(tmp_path):
         )
         assert confirmed.status_code == 200, confirmed.text
 
-        # Partial refund on the demo 76.00 dinner: header stays net, the row keeps the original amount.
+        # Partial refund on the demo 76.00 dinner: header stays net; the page shows net with the original struck through.
         with sqlite3.connect(app.state.db_path) as conn:
             conn.execute(
                 "UPDATE transactions SET refund_offset_cents = 1000, refund_match_status = 'partial' WHERE id = ?",
@@ -149,17 +149,20 @@ def test_category_orders_annotate_refund_against_net_header(tmp_path):
 
     js = (ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
     load_orders = js.split("async function loadOrders()", 1)[1].split("function shiftMonth", 1)[0]
+    item_fn = js.split("function transactionItem(", 1)[1].split("let ledgerSubcategories", 1)[0]
     assert "orderNet: true" in load_orders
-    assert "（退款 ${yuan(tx.refund_offset_cents)}，计入 ${yuan(net)}）" in js
-    # Full refunds use the same 计入 annotation on this page.
-    assert "Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)))" in js
+    assert "money.textContent = yuan(net);" in item_fn
+    assert 'original.className = "money-original";' in item_fn
+    assert "original.textContent = yuan(tx.amount_cents);" in item_fn
+    # Full refunds use the same net + struck-through original presentation.
+    assert "Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)))" in item_fn
+    assert "（退款 ${yuan(tx.refund_offset_cents)}，计入 ${yuan(net)}）" not in js
     # 清单页 keeps its existing refund note.
-    assert "（已退款）" in js
-    assert "（退款 ¥${yuan(tx.refund_offset_cents)}）" in js
+    assert "（已退款）" in item_fn
+    assert "（退款 ¥${yuan(tx.refund_offset_cents)}）" in item_fn
     css = (ROOT / "app" / "static" / "styles.css").read_text(encoding="utf-8")
-    assert "max-content" not in css
     assert ".tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }" in css
-    assert "#orders-list .tx .money { white-space: normal; }" in css
-    assert "#orders-list .tx .money .meta { display: block; }" in css
-    assert ".money { font-variant-numeric: tabular-nums; font-weight: 650; white-space: nowrap; }" in css
-    assert ".meta, .fine, .legend { color: var(--muted); font-size: 12px; }" in css
+    assert "#orders-list .tx .money-original {" in css
+    assert "text-decoration: line-through;" in css
+    assert "white-space: nowrap;" in css.split("#orders-list .tx .money-original {", 1)[1].split("}", 1)[0]
+    assert "#orders-list .tx .money { white-space: normal; }" not in css
