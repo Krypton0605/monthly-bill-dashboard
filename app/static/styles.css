@@ -547,7 +547,17 @@ h2 {
 .back-link:hover { border-color: var(--seal); }
 
 .tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }
-.tx .money { text-align: right; }
+.tx .money { text-align: right; min-width: 0; white-space: normal; }
+.tx .money .money-refund {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-align: right;
+}
 #orders-list .tx .money-original {
   display: block;
   margin-top: 2px;

@@ -157,11 +157,14 @@ def test_category_orders_annotate_refund_against_net_header(tmp_path):
     # Full refunds use the same net + struck-through original presentation.
     assert "Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)))" in item_fn
     assert "（退款 ${yuan(tx.refund_offset_cents)}，计入 ${yuan(net)}）" not in js
-    # 清单页 keeps its existing refund note.
+    # 清单页 keeps its existing refund note and wraps it below the amount.
+    assert 'refundNote.className = "meta money-refund";' in item_fn
     assert "（已退款）" in item_fn
     assert "（退款 ¥${yuan(tx.refund_offset_cents)}）" in item_fn
     css = (ROOT / "app" / "static" / "styles.css").read_text(encoding="utf-8")
     assert ".tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }" in css
+    assert ".tx .money .money-refund {" in css
+    assert "display: block;" in css.split(".tx .money .money-refund {", 1)[1].split("}", 1)[0]
     assert "#orders-list .tx .money-original {" in css
     assert "text-decoration: line-through;" in css
     assert "white-space: nowrap;" in css.split("#orders-list .tx .money-original {", 1)[1].split("}", 1)[0]
