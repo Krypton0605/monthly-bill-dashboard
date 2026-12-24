@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     platform_category TEXT NOT NULL DEFAULT '',
     counterparty_account TEXT NOT NULL DEFAULT '',
     remark TEXT NOT NULL DEFAULT '',
+    user_note TEXT NOT NULL DEFAULT '',
     fund_status TEXT NOT NULL DEFAULT '',
     refunded_amount_cents INTEGER,
     service_fee_cents INTEGER,
