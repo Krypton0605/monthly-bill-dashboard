@@ -717,7 +717,12 @@ function transactionItem(tx, options) {
     const isFullRefund = tx.refund_offset_cents >= tx.amount_cents;
     const refundNote = document.createElement("span");
     refundNote.className = "meta";
-    refundNote.textContent = isFullRefund ? "（已退款）" : `（退款 ¥${yuan(tx.refund_offset_cents)}）`;
+    if (options && options.orderNet) {
+      const net = Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)));
+      refundNote.textContent = `（退款 ${yuan(tx.refund_offset_cents)}，计入 ${yuan(net)}）`;
+    } else {
+      refundNote.textContent = isFullRefund ? "（已退款）" : `（退款 ¥${yuan(tx.refund_offset_cents)}）`;
+    }
     money.append(refundNote);
   }
   if (options && options.editable && (tx.direction === "in" || tx.direction === "out")) {
@@ -2138,7 +2143,7 @@ async function loadOrders() {
     host.innerHTML = `<p class="empty">没有订单。</p>`;
     return;
   }
-  host.replaceChildren(transactionList(data.transactions, { showDate: true }));
+  host.replaceChildren(transactionList(data.transactions, { showDate: true, orderNet: true }));
 }
 
 

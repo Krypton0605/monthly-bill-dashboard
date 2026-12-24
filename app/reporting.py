@@ -428,7 +428,13 @@ def build_transactions_filter(
             ],
         }
         if income_bucket:
-            rows = [row for row in rows if income_category(row) == income_bucket]
+            # Card counts already skip confirmed-offset refund income. Keep the
+            # filtered list on the same rows so 「待定」 matches the card.
+            rows = [
+                row
+                for row in rows
+                if income_category(row) == income_bucket and not is_offset_refund_income(row)
+            ]
 
     expense_summary = None
     if direction == "out":
