@@ -191,11 +191,13 @@ def test_bidirectional_merge_lww_and_no_clobber(tmp_path):
         tx_a = out_txs[0]
         tx_b = out_txs[1]
 
-        # Simulate iPhone editing tx_a with a future updated_at timestamp
-        future_ts = "2099-01-01T12:00:00Z"
+        # Simulate iPhone editing tx_a with a future per-field timestamp
+        future_ts = "2099-01-01T12:00:00.000Z"
         tx_a["confirmed_category"] = "住"
         tx_a["confirmed_subcategory"] = "日用"
+        tx_a["category_updated_at"] = future_ts
         tx_a["user_note"] = "手机端修改的备注"
+        tx_a["note_updated_at"] = future_ts
         tx_a["updated_at"] = future_ts
         sync_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -244,7 +246,8 @@ def test_bidirectional_merge_soft_delete_hides_on_mac(tmp_path):
         snap = json.loads(sync_path.read_text(encoding="utf-8"))
         target = next(tx for tx in snap["transactions"] if tx["direction"] == "out" and tx["counts_as_spending"])
         target["deleted"] = True
-        target["updated_at"] = "2099-01-02T00:00:00Z"
+        target["deleted_updated_at"] = "2099-01-02T00:00:00.000Z"
+        target["updated_at"] = "2099-01-02T00:00:00.000Z"
         sync_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # Opening/refreshing Mac pulls the soft delete
@@ -258,3 +261,166 @@ def test_bidirectional_merge_soft_delete_hides_on_mac(tmp_path):
         by_id = {tx["id"]: tx for tx in re_snap["transactions"]}
         assert by_id[target["id"]]["deleted"] is True
         assert re_snap["transaction_count"] == after_summary["transaction_count"]
+
+
+def test_per_field_merge_phone_note_does_not_clobber_mac_category_and_refund(tmp_path):
+    """Regression test for Fix 1: phone editing ONLY user_note must NOT clobber Mac's category or refund."""
+    import re
+
+    db_path = tmp_path / "ledger.sqlite"
+    sync_path = tmp_path / "icloud" / "bill-workbench-sync.json"
+    app = create_app(db_path=db_path, icloud_sync_path=sync_path)
+
+    with TestClient(app) as client:
+        _upload_fixture(client, "wechat_2026-12_demo.xlsx")
+        _upload_fixture(client, "alipay_2026-12_demo.csv")
+
+        # Snapshot before Mac edits (simulating what iPhone had downloaded earlier)
+        phone_stale_base = json.loads(sync_path.read_text(encoding="utf-8"))
+
+        # Confirm a refund case on Mac
+        refund_cases = client.get("/api/review?month=2026-12&queue=refund").json()["items"]
+        pair_case = next(c for c in refund_cases if c.get("kind") == "pair" and c.get("original"))
+        refund_orig_id = pair_case["original"]["id"]
+        r_ref = client.post(
+            "/api/review/refund",
+            json={"action": "confirm_full", "link_id": pair_case["id"]},
+        )
+        assert r_ref.status_code == 200
+
+        # Confirm category on that same transaction on Mac
+        r_cat = client.post(
+            "/api/review/category",
+            json={
+                "tx_id": refund_orig_id,
+                "category": "食",
+                "subcategory": "水果",
+                "remember": False,
+            },
+        )
+        assert r_cat.status_code == 200
+
+        # Verify Fix 4: millisecond precision UTC timestamps
+        mac_snap = json.loads(sync_path.read_text(encoding="utf-8"))
+        mac_tx = next(tx for tx in mac_snap["transactions"] if tx["local_id"] == refund_orig_id)
+        ms_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+        assert ms_pattern.match(mac_tx["updated_at"])
+        assert ms_pattern.match(mac_tx["category_updated_at"])
+        assert ms_pattern.match(mac_tx["refund_updated_at"])
+
+        # Now simulate iPhone editing ONLY user_note on its older copy (without Mac's category/refund)
+        for tx in phone_stale_base["transactions"]:
+            if tx["local_id"] == refund_orig_id:
+                tx["confirmed_category"] = None
+                tx["confirmed_subcategory"] = None
+                tx["category_updated_at"] = ""
+                tx["refund_status"] = "none"
+                tx["refund_offset_cents"] = 0
+                tx["refund_updated_at"] = ""
+                tx["user_note"] = "手机只改了这条备注"
+                tx["note_updated_at"] = "2099-06-01T10:00:00.500Z"
+                tx["updated_at"] = "2099-06-01T10:00:00.500Z"
+        sync_path.write_text(json.dumps(phone_stale_base, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Mac refreshes & writes back -> MUST keep Mac's category + refund AND pull iPhone's note!
+        client.get("/api/summary?month=2026-12")
+        client.post("/api/sync/icloud")
+
+        merged_snap = json.loads(sync_path.read_text(encoding="utf-8"))
+        merged_tx = next(tx for tx in merged_snap["transactions"] if tx["local_id"] == refund_orig_id)
+        assert merged_tx["confirmed_category"] == "食"
+        assert merged_tx["confirmed_subcategory"] == "水果"
+        assert merged_tx["refund_status"] == "confirmed"
+        assert merged_tx["refund_offset_cents"] == merged_tx["amount_cents"]
+        assert merged_tx["user_note"] == "手机只改了这条备注"
+
+
+def test_soft_delete_filters_refund_and_cross_platform_and_restores_on_api_or_reimport(tmp_path):
+    """Regression tests for Fix 2 & Fix 3: deleted filtering everywhere + restore API + re-import revival."""
+    db_path = tmp_path / "ledger.sqlite"
+    sync_path = tmp_path / "icloud" / "bill-workbench-sync.json"
+    app = create_app(db_path=db_path, icloud_sync_path=sync_path)
+
+    with TestClient(app) as client:
+        _upload_fixture(client, "wechat_2026-12_demo.xlsx")
+        _upload_fixture(client, "alipay_2026-12_demo.csv")
+
+        summary_before = client.get("/api/summary?month=2026-12").json()
+        assert summary_before["cross_platform_open"] >= 1
+        refund_before = client.get("/api/review?month=2026-12&queue=refund").json()["items"]
+        assert len(refund_before) >= 1
+
+        # Find a cross-platform flagged tx and a refund original tx, soft-delete both via iCloud
+        snap = json.loads(sync_path.read_text(encoding="utf-8"))
+        cross_tx = next(tx for tx in snap["transactions"] if tx["cross_platform"])
+        refund_tx_local_id = refund_before[0]["original"]["id"]
+
+        import time
+        from app.db import utc_now
+
+        # Use a real current timestamp (not year 2099) so subsequent restore/reimport is genuinely newer
+        del_ts = utc_now()
+        for tx in snap["transactions"]:
+            if tx["id"] == cross_tx["id"] or tx["local_id"] == refund_tx_local_id:
+                tx["deleted"] = True
+                tx["deleted_updated_at"] = del_ts
+                tx["updated_at"] = del_ts
+        sync_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+        time.sleep(0.01)
+
+        # Cross-platform open count drops & deleted refund case disappears
+        summary_after = client.get("/api/summary?month=2026-12").json()
+        assert summary_after["cross_platform_open"] < summary_before["cross_platform_open"]
+        refund_after = client.get("/api/review?month=2026-12&queue=refund").json()["items"]
+        assert all((c.get("original") or {}).get("id") != refund_tx_local_id for c in refund_after)
+
+        # Deleted list endpoint shows both rows; restore one via API
+        deleted_resp = client.get("/api/transactions/deleted").json()
+        deleted_ids = {item["id"] for item in deleted_resp["items"]}
+        assert cross_tx["local_id"] in deleted_ids
+        assert refund_tx_local_id in deleted_ids
+
+        restore_resp = client.post("/api/transactions/restore", json={"tx_id": cross_tx["local_id"]})
+        assert restore_resp.status_code == 200
+        summary_restored = client.get("/api/summary?month=2026-12").json()
+        assert summary_restored["cross_platform_open"] == summary_before["cross_platform_open"]
+
+        # Re-importing the original fixture revives the remaining soft-deleted row!
+        _upload_fixture(client, "wechat_2026-12_demo.xlsx")
+        _upload_fixture(client, "alipay_2026-12_demo.csv")
+        deleted_after_reimport = client.get("/api/transactions/deleted").json()
+        assert deleted_after_reimport["count"] == 0
+
+
+def test_corrupt_sync_file_self_heals_and_download_merges_first(tmp_path):
+    """Regression test for Fix 5: corrupt sync JSON self-heals; /api/export/sync-json merges iPhone edits first."""
+    db_path = tmp_path / "ledger.sqlite"
+    sync_path = tmp_path / "icloud" / "bill-workbench-sync.json"
+    app = create_app(db_path=db_path, icloud_sync_path=sync_path)
+
+    with TestClient(app) as client:
+        _upload_fixture(client, "wechat_2026-12_demo.xlsx")
+        assert sync_path.is_file()
+
+        # Corrupt the sync file on disk
+        sync_path.write_text("{corrupt truncated json", encoding="utf-8")
+
+        # Refreshing Mac must self-heal and rebuild valid JSON (and keep backup)
+        summary = client.get("/api/summary?month=2026-12").json()
+        assert summary["transaction_count"] > 0
+        rebuilt = json.loads(sync_path.read_text(encoding="utf-8"))
+        assert rebuilt["schema_version"] == 1
+        assert rebuilt["transaction_count"] == summary["transaction_count"]
+        backups = list(sync_path.parent.glob("bill-workbench-sync.corrupt-*.json"))
+        assert len(backups) == 1
+
+        # Write a newer phone note to sync file, then download /api/export/sync-json -> must merge first!
+        target = next(tx for tx in rebuilt["transactions"] if tx["direction"] == "out")
+        target["user_note"] = "下载前应先合并的手机备注"
+        target["note_updated_at"] = "2099-08-01T00:00:00.250Z"
+        target["updated_at"] = "2099-08-01T00:00:00.250Z"
+        sync_path.write_text(json.dumps(rebuilt, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        dl = client.get("/api/export/sync-json").json()
+        dl_tx = next(tx for tx in dl["transactions"] if tx["id"] == target["id"])
+        assert dl_tx["user_note"] == "下载前应先合并的手机备注"

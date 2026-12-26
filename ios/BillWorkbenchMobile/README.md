@@ -1,41 +1,42 @@
 # 月末账单工作台 · iPhone 版（SwiftUI）
 
-本目录是「月末账单工作台」的 iPhone 伴侣 App（可编辑）（SwiftUI，iOS 17+），仅供个人自用安装，不上架 App Store。
+本目录是「月末账单工作台」的 iPhone 伴侣 App（SwiftUI，iOS 17+），仅供个人自用安装，不上架 App Store。
 
 ## 功能概览
 
 - **总览**：月度净支出、已确认外快、余额宝收入、衣食住行环形图与占比列表（点击分类可钻取小类和明细）、每日支出趋势柱图。
-- **清单**：按月查看明细，支持关键词搜索、全部/支出/收入切换、支出大类/小类筛选、收入分类筛选、微信/支付宝平台筛选，点击单条可看详情并编辑分类/备注、审核确认、软删除。
+- **清单**：按月查看明细，支持关键词搜索、全部/支出/收入切换、支出大类/小类筛选、收入分类筛选、微信/支付宝平台筛选。
 - **日历**：周日至周六月历热力图，点击任意一天在下方直接展开当天明细。
-- **数据源**：内置由 `fixtures/` 生成的虚构示例数据（启动即可预览），也可绑定 iCloud Drive 中的真实同步快照文件。
+- **编辑与审核**：点击任意一条流水可修改分类/小类（含自定义小类）、收入分类、备注、一键采用建议审核确认，以及软删除与恢复。支持离线编辑，联网后由 iCloud Drive 自动上传。
+- **数据源**：内置由 `fixtures/` 生成的虚构示例数据（启动即可预览），也可绑定 iCloud Drive 中的同步文件实现 Mac ↔ iPhone 双向同步。
 
 ## 为什么不用 Xcode 的 iCloud Capability？
 
 免费 Apple ID（Personal Team）在 Xcode 中**不支持**开启 `iCloud` 能力（否则签名会报错 `Personal development teams do not support the iCloud capability`）。
 
-因此本工程采用 **Mac 写入 iCloud Drive + iPhone 文件选择器与安全作用域书签（Security-Scoped Bookmark）** 方案：
+因此本工程采用 **Mac 自动写入 iCloud Drive + iPhone 文件选择器与安全作用域书签（Security-Scoped Bookmark）** 方案：
 
-1. **Mac 端**：每次数据变更后自动将同步快照原子写入（「导出」弹窗里也有手动「同步到 iCloud」兜底）：
+1. **Mac 端**：每次导入、改分类、审核确认、修改备注或恢复删除后，都会自动将最新数据原子写入：
    `~/Library/Mobile Documents/com~apple~CloudDocs/月末账单工作台/bill-workbench-sync.json`
-2. **iPhone 端**：首次点击右上角数据源标签 →「从 iCloud Drive 选择同步文件」，选中 `iCloud Drive → 月末账单工作台 → bill-workbench-sync.json`。App 会保存安全书签，**之后每次打开或下拉刷新都会自动读取 iCloud 最新文件，无需重新选择**，且完全兼容免费 Apple ID 签名。
+   （导出弹窗内仍保留「同步到 iCloud」手动按钮作兜底）。
+2. **iPhone 端**：首次点击右上角数据源标签 →「从 iCloud Drive 选择同步文件」，选中 `iCloud Drive → 月末账单工作台 → bill-workbench-sync.json`。App 会保存安全书签，**之后每次打开、下拉刷新或编辑保存都会自动读写该 iCloud 文件，无需重复选择**，且完全兼容免费 Apple ID 签名。
 
-## 数据格式与未来回写预留
+## 双向合并与冲突策略
 
-同步快照 `bill-workbench-sync.json`（`schema_version: 1`）中每条流水记录均预留：
+同步文件 `bill-workbench-sync.json`（`schema_version: 1`）中每条记录均带稳定唯一 `id`（`dedup_fingerprint`）与精确到毫秒的按字段组 UTC 时间戳：
 
-- `id`：全局稳定的唯一标识（取自账单库 `dedup_fingerprint`）
-- `updated_at` / `created_at`：UTC ISO-8601 时间戳
-- `deleted`：软删除标记（默认 `false`）
+- `category_updated_at`：分类 / 小类 / 收入分类
+- `note_updated_at`：用户备注
+- `refund_updated_at`：退款状态与抵消金额
+- `deleted_updated_at`：软删除与恢复标记
 
-iPhone 端编辑（改分类/备注、审核确认、软删除）会更新 `updated_at` 并写回同步文件；Mac 端打开/刷新时按 `id + updated_at` 双向合并，后修改的为准（Last-Write-Wins），软删除用 tombstone 保留。
+双端合并按**字段组独立比对、后修改的赢（Last-Write-Wins）**：例如手机端只改了备注，不会覆盖 Mac 端刚确认的分类或退款；误删的记录可在 Mac 导出弹窗、iPhone 数据源页恢复，或在 Mac 重新导入同一官方账单时自动找回。
 
 ---
 
 ## 用免费 Apple ID 签名安装到自己的 iPhone（7 天重签）
 
 ### 前置准备
-
-- 从零 clone 后先在仓库根目录跑一次 `python3 scripts/prepare_icons.py`，把 `AppIcon.png` 从 `AppIcon.png.b64` 解码出来（图标以 base64 文本入库）
 
 - Mac 已安装 Xcode（本机已验证 Xcode 可编译本工程）
 - iPhone 为 iOS 17 或以上，准备数据线连接 Mac
@@ -78,13 +79,12 @@ iPhone 端编辑（改分类/备注、审核确认、软删除）会更新 `upda
 
 1. 将 iPhone 连上 Mac（或同一局域网下已开启无线调试）
 2. 打开 `BillWorkbenchMobile.xcodeproj`，按 `Cmd + R` 重新运行一次即可续期 7 天
-3. **不会丢失已绑定的 iCloud 文件书签**（只要不手动卸载 App、不改 Bundle Identifier）
+3. **不会丢失已绑定的 iCloud 文件书签与本地离线缓存**（只要不手动卸载 App、不改 Bundle Identifier）
 
 ---
 
 ## 同步真实账单的步骤
 
-1. 启动 Mac 版「月末账单工作台」（如果是已打包的 `.app`，需按根目录 README 重新执行一次 `npm run build:mac` 让 Mac 桌面包带上新的同步入口；直接运行 `.venv/bin/python -m app` 则立即可用）。
-2. 在 Mac 端右上角点「导出」→ 在弹窗底部点「同步到 iCloud」。
-3. 等待几秒让 iCloud Drive 完成同步，在 iPhone 打开「账单工作台」→ 点右上角「示例数据」→「从 iCloud Drive 选择同步文件」→ 选中 `iCloud Drive / 月末账单工作台 / bill-workbench-sync.json`。
-4. 之后每次在 Mac 整理完账单点一次「同步到 iCloud」，iPhone 端下拉刷新即可看到最新数据。
+1. 启动 Mac 版「月末账单工作台」，任意导入、改分类、审核或修改备注都会自动生成并更新 `iCloud Drive / 月末账单工作台 / bill-workbench-sync.json`（首次也可在右上角「导出」弹窗里点一次「同步到 iCloud」立即生成）。
+2. 等待几秒让 iCloud Drive 完成同步，在 iPhone 打开「账单工作台」→ 点右上角「示例数据」→「从 iCloud Drive 选择同步文件」→ 选中 `iCloud Drive / 月末账单工作台 / bill-workbench-sync.json`。
+3. 之后双端均自动双向同步：Mac 端变更自动写入 iCloud、打开或刷新自动合并手机修改；iPhone 端编辑自动写回 iCloud（离线时先存本机，联网后自动上传），下拉刷新即可拉取 Mac 最新变更。

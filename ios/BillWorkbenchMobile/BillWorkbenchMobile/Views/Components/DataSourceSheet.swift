@@ -119,6 +119,42 @@ struct DataSourceSheet: View {
                     }
                     .ledgerCard()
 
+                    // Soft-deleted records recovery card
+                    if !store.deletedTransactions.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("已删除记录（\(store.deletedTransactions.count) 条，可恢复）")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(LedgerTheme.ink)
+                            ForEach(store.deletedTransactions) { tx in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(tx.displayMerchant)
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(LedgerTheme.ink)
+                                            .lineLimit(1)
+                                        Text("\(tx.date) · ¥\(LedgerFormat.yuan(tx.amountCents))")
+                                            .font(.system(size: 11.5))
+                                            .monospacedDigit()
+                                            .foregroundStyle(LedgerTheme.muted)
+                                    }
+                                    Spacer()
+                                    Button("恢复") {
+                                        store.updateTransaction(id: tx.id, deleted: false)
+                                    }
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(LedgerTheme.moss)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(LedgerTheme.mossSoft))
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .ledgerCard()
+                    }
+
                     // Instructions card
                     VStack(alignment: .leading, spacing: 8) {
                         Text("同步步骤")

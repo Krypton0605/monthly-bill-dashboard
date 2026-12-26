@@ -187,6 +187,21 @@ def _apply(conn: sqlite3.Connection, parsed: ParseResult, filename: str, data: b
                 ),
             )
         except sqlite3.IntegrityError:
+            existing = conn.execute(
+                "SELECT id, deleted FROM transactions WHERE dedup_fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+            if existing is not None and int(existing["deleted"] or 0) == 1:
+                conn.execute(
+                    """
+                    UPDATE transactions
+                    SET deleted = 0, deleted_updated_at = ?, updated_at = ?, import_batch_id = ?
+                    WHERE id = ?
+                    """,
+                    (now, now, batch_id, int(existing["id"])),
+                )
+                inserted_ids.append(int(existing["id"]))
+                continue
             duplicates += 1
             continue
         inserted_ids.append(int(inserted.lastrowid))

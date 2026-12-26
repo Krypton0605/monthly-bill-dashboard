@@ -2069,7 +2069,55 @@ function wireExportDialog() {
   };
   const syncStatusNode = $("sync-icloud-status");
   const syncBtn = $("sync-icloud-btn");
+  const deletedSection = $("deleted-restore-section");
+  const deletedTitle = $("deleted-restore-title");
+  const deletedList = $("deleted-restore-list");
+  const refreshDeletedRestoreList = async () => {
+    if (!deletedSection || !deletedList || !deletedTitle) return;
+    try {
+      const resp = await fetch("/api/transactions/deleted");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data.count) {
+        deletedSection.hidden = true;
+        deletedList.innerHTML = "";
+        return;
+      }
+      deletedSection.hidden = false;
+      deletedTitle.textContent = `已软删除记录（${data.count} 条，可点右侧恢复）：`;
+      deletedList.innerHTML = data.items
+        .map(
+          (item) => `
+          <li class="deleted-restore-item">
+            <span>${esc(item.transacted_at.slice(0, 10))} · ${esc(item.merchant || item.description || "（无对方）")} · ¥${yuan(item.amount_cents)}</span>
+            <button type="button" class="quiet" data-restore-id="${item.id}">恢复</button>
+          </li>`
+        )
+        .join("");
+      deletedList.querySelectorAll("button[data-restore-id]").forEach((btnNode) => {
+        btnNode.addEventListener("click", async () => {
+          btnNode.disabled = true;
+          const txId = Number(btnNode.dataset.restoreId);
+          const r = await fetch("/api/transactions/restore", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tx_id: txId }),
+          });
+          if (r.ok) {
+            await refreshDeletedRestoreList();
+            await refreshIcloudSyncStatus();
+            await renderHome();
+          } else {
+            btnNode.disabled = false;
+          }
+        });
+      });
+    } catch (_err) {
+      // ignore
+    }
+  };
   const refreshIcloudSyncStatus = async () => {
+    refreshDeletedRestoreList();
     if (!syncStatusNode) return;
     try {
       const resp = await fetch("/api/sync/icloud/status");

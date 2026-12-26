@@ -31,6 +31,10 @@ final class LedgerStore: ObservableObject {
         (snapshot?.transactions ?? []).filter { !$0.deleted }
     }
 
+    var deletedTransactions: [BillTransaction] {
+        (snapshot?.transactions ?? []).filter { $0.deleted }
+    }
+
     var hasSavedICloudBookmark: Bool {
         UserDefaults.standard.data(forKey: Self.bookmarkKey) != nil
     }
@@ -228,29 +232,40 @@ final class LedgerStore: ObservableObject {
             if LedgerTaxonomy.majors.contains(cat) {
                 let cleanedSub = (expenseSubcategory ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let finalSub = cleanedSub.isEmpty ? (LedgerTaxonomy.subcategories(for: cat).first ?? "其他") : String(cleanedSub.prefix(30))
-                tx.confirmedCategory = cat
-                tx.confirmedSubcategory = finalSub
-                tx.suggestedCategory = cat
-                tx.suggestedSubcategory = finalSub
-                tx.effectiveCategory = cat
-                tx.effectiveSubcategory = finalSub
+                if tx.confirmedCategory != cat || tx.confirmedSubcategory != finalSub {
+                    tx.confirmedCategory = cat
+                    tx.confirmedSubcategory = finalSub
+                    tx.suggestedCategory = cat
+                    tx.suggestedSubcategory = finalSub
+                    tx.effectiveCategory = cat
+                    tx.effectiveSubcategory = finalSub
+                    tx.categoryUpdatedAt = now
+                }
             }
         }
 
         if tx.direction == .in, let bucket = incomeBucket {
             if LedgerTaxonomy.incomeBuckets.contains(bucket) {
-                tx.confirmedIncomeBucket = bucket
-                tx.suggestedIncomeBucket = bucket
-                tx.effectiveIncomeBucket = bucket
+                if tx.confirmedIncomeBucket != bucket {
+                    tx.confirmedIncomeBucket = bucket
+                    tx.suggestedIncomeBucket = bucket
+                    tx.effectiveIncomeBucket = bucket
+                    tx.categoryUpdatedAt = now
+                }
             }
         }
 
         if let note = userNote {
-            tx.userNote = String(note.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+            let cleanedNote = String(note.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+            if tx.userNote != cleanedNote {
+                tx.userNote = cleanedNote
+                tx.noteUpdatedAt = now
+            }
         }
 
-        if let isDeleted = deleted {
+        if let isDeleted = deleted, tx.deleted != isDeleted {
             tx.deleted = isDeleted
+            tx.deletedUpdatedAt = now
         }
 
         tx.updatedAt = now
@@ -332,7 +347,7 @@ final class LedgerStore: ObservableObject {
         }
     }
 
-    // MARK: - Merge & Snapshot Helpers (Last-Write-Wins)
+    // MARK: - Merge & Snapshot Helpers (Per-Field Last-Write-Wins)
 
     static func mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot) -> SyncSnapshot {
         var byId: [String: BillTransaction] = [:]
@@ -345,9 +360,7 @@ final class LedgerStore: ObservableObject {
 
         for localTx in local.transactions {
             if let remoteTx = byId[localTx.id] {
-                if isLater(localTx.updatedAt, than: remoteTx.updatedAt) {
-                    byId[localTx.id] = localTx
-                }
+                byId[localTx.id] = mergeTransaction(local: localTx, remote: remoteTx)
             } else {
                 byId[localTx.id] = localTx
                 orderedIds.append(localTx.id)
@@ -374,6 +387,66 @@ final class LedgerStore: ObservableObject {
         return recomputeEnvelope(base)
     }
 
+    /// Merge two versions of the same transaction independently per field group:
+    /// category, user_note, refund, and deleted — so editing one field never clobbers another.
+    static func mergeTransaction(local: BillTransaction, remote: BillTransaction) -> BillTransaction {
+        var merged = remote
+
+        let localCatTs = local.categoryUpdatedAt ?? local.updatedAt
+        let remoteCatTs = remote.categoryUpdatedAt ?? remote.updatedAt
+        if isLater(localCatTs, than: remoteCatTs) {
+            merged.confirmedCategory = local.confirmedCategory
+            merged.confirmedSubcategory = local.confirmedSubcategory
+            merged.suggestedCategory = local.suggestedCategory
+            merged.suggestedSubcategory = local.suggestedSubcategory
+            merged.effectiveCategory = local.effectiveCategory
+            merged.effectiveSubcategory = local.effectiveSubcategory
+            merged.confirmedIncomeBucket = local.confirmedIncomeBucket
+            merged.suggestedIncomeBucket = local.suggestedIncomeBucket
+            merged.effectiveIncomeBucket = local.effectiveIncomeBucket
+            merged.categoryUpdatedAt = localCatTs
+        }
+
+        let localNoteTs = local.noteUpdatedAt ?? local.updatedAt
+        let remoteNoteTs = remote.noteUpdatedAt ?? remote.updatedAt
+        if isLater(localNoteTs, than: remoteNoteTs) {
+            merged.userNote = local.userNote
+            merged.noteUpdatedAt = localNoteTs
+        }
+
+        let localRefundTs = local.refundUpdatedAt ?? local.updatedAt
+        let remoteRefundTs = remote.refundUpdatedAt ?? remote.updatedAt
+        if isLater(localRefundTs, than: remoteRefundTs) {
+            merged.refundStatus = local.refundStatus
+            merged.refundOffsetCents = local.refundOffsetCents
+            merged.netCents = local.netCents
+            merged.folded = local.folded
+            merged.isOffsetRefundIncome = local.isOffsetRefundIncome
+            merged.refundUpdatedAt = localRefundTs
+        }
+
+        let localDelTs = local.deletedUpdatedAt ?? local.updatedAt
+        let remoteDelTs = remote.deletedUpdatedAt ?? remote.updatedAt
+        if isLater(localDelTs, than: remoteDelTs) {
+            merged.deleted = local.deleted
+            merged.deletedUpdatedAt = localDelTs
+        }
+
+        let candidates = [
+            remote.updatedAt,
+            local.updatedAt,
+            merged.categoryUpdatedAt ?? "",
+            merged.noteUpdatedAt ?? "",
+            merged.refundUpdatedAt ?? "",
+            merged.deletedUpdatedAt ?? "",
+        ].filter { !$0.isEmpty }
+        if let latest = candidates.max(by: { isLater($1, than: $0) }) {
+            merged.updatedAt = latest
+        }
+
+        return merged
+    }
+
     static func recomputeEnvelope(_ snap: SyncSnapshot) -> SyncSnapshot {
         var copy = snap
         let active = snap.transactions.filter { !$0.deleted }
@@ -393,15 +466,14 @@ final class LedgerStore: ObservableObject {
     }
 
     static func isLater(_ lhs: String, than rhs: String) -> Bool {
-        if let d1 = parseISO(lhs), let d2 = parseISO(rhs) {
-            return d1 > d2
-        }
-        return lhs > rhs
+        guard let d1 = parseISO(lhs) else { return false }
+        guard let d2 = parseISO(rhs) else { return true }
+        return d1 > d2
     }
 
     static func utcNowISO() -> String {
         let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter.string(from: Date())
     }

@@ -122,4 +122,35 @@ final class LedgerStoreTests: XCTestCase {
         XCTAssertEqual(byId[local.transactions[idxA].id]?.userNote, "手机更新")
         XCTAssertEqual(byId[local.transactions[idxB].id]?.userNote, "Mac更新")
     }
+
+    func testPerFieldMergeDoesNotClobberOtherFields() throws {
+        let store = try makeFixtureStore()
+        let base = try XCTUnwrap(store.snapshot)
+        var local = base
+        var remote = base
+
+        let idx = try XCTUnwrap(local.transactions.firstIndex { $0.direction == .out })
+        // Remote (Mac) confirmed category at T1
+        remote.transactions[idx].confirmedCategory = "食"
+        remote.transactions[idx].confirmedSubcategory = "午餐"
+        remote.transactions[idx].effectiveCategory = "食"
+        remote.transactions[idx].effectiveSubcategory = "午餐"
+        remote.transactions[idx].categoryUpdatedAt = "2099-06-01T10:00:00.100Z"
+        remote.transactions[idx].noteUpdatedAt = ""
+        remote.transactions[idx].updatedAt = "2099-06-01T10:00:00.100Z"
+
+        // Local (iPhone) only edited userNote at T2 (later than T1)
+        local.transactions[idx].confirmedCategory = nil
+        local.transactions[idx].confirmedSubcategory = nil
+        local.transactions[idx].categoryUpdatedAt = ""
+        local.transactions[idx].userNote = "手机只改备注"
+        local.transactions[idx].noteUpdatedAt = "2099-06-01T10:00:01.250Z"
+        local.transactions[idx].updatedAt = "2099-06-01T10:00:01.250Z"
+
+        let merged = LedgerStore.mergeSnapshots(local: local, remote: remote)
+        let result = try XCTUnwrap(merged.transactions.first { $0.id == local.transactions[idx].id })
+        XCTAssertEqual(result.confirmedCategory, "食")
+        XCTAssertEqual(result.confirmedSubcategory, "午餐")
+        XCTAssertEqual(result.userNote, "手机只改备注")
+    }
 }

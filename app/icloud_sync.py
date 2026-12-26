@@ -1,11 +1,16 @@
-"""iCloud Drive bidirectional JSON sync for the iPhone companion app.
+"""iCloud Drive bidirectional JSON sync with per-field Last-Write-Wins merge.
 
 Reads and atomically writes a single JSON snapshot in iCloud Drive:
   ~/Library/Mobile Documents/com~apple~CloudDocs/月末账单工作台/bill-workbench-sync.json
 
-Conflict strategy: Last-Write-Wins per transaction `id` (dedup_fingerprint)
-based on UTC ISO-8601 `updated_at`. Soft-deletes (`deleted: true`) propagate
-and hide records from Mac & iPhone views without losing tombstones.
+Conflict strategy: per-field-group Last-Write-Wins (millisecond UTC ISO-8601):
+  - category_updated_at : confirmed_category / confirmed_subcategory / confirmed_income_bucket
+  - note_updated_at     : user_note
+  - refund_updated_at   : refund_match_status / refund_offset_cents
+  - deleted_updated_at  : deleted (soft-delete tombstone & restore)
+
+If the sync file on disk is corrupt/truncated, it is backed up and rebuilt
+automatically from the local SQLite database so sync never gets stuck.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ SYNC_FOLDER_NAME = "月末账单工作台"
 SYNC_FILENAME = "bill-workbench-sync.json"
 ICLOUD_DRIVE_ROOT = Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
 ALLOWED_REFUND_STATUSES = frozenset({"none", "suspected", "confirmed", "rejected", "partial"})
-MAX_USER_NOTE_LENGTH = 200
+MAX_USER_NOTE_LENGTH = 500
 
 
 class SyncError(Exception):
@@ -81,25 +86,108 @@ def _parse_iso_utc(value: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = None) -> dict:
-    """Pull newer edits & soft-deletes from the iCloud sync JSON into local SQLite.
+def _is_later(remote_str: str | None, local_str: str | None) -> bool:
+    r = _parse_iso_utc(remote_str)
+    if r is None:
+        return False
+    l = _parse_iso_utc(local_str)
+    if l is None:
+        return True
+    return r > l
 
-    Uses Last-Write-Wins by comparing each record's `updated_at` against the
-    local row's `updated_at`. Never overwrites newer local edits.
+
+def _max_iso(*values: str | None) -> str:
+    best_str = ""
+    best_dt: datetime | None = None
+    for val in values:
+        dt = _parse_iso_utc(val)
+        if dt is not None and (best_dt is None or dt > best_dt):
+            best_dt = dt
+            best_str = str(val).strip()
+    return best_str or utc_now()
+
+
+def _remote_field_ts(item: dict, field_key: str) -> str:
+    """Return per-field timestamp, falling back to updated_at only for legacy snapshots."""
+    if field_key in item:
+        val = item.get(field_key)
+        return str(val).strip() if isinstance(val, str) else ""
+    val = item.get("updated_at")
+    return str(val).strip() if isinstance(val, str) else ""
+
+
+def _local_col(row: sqlite3.Row, key: str, default: str = "") -> str:
+    if key in row.keys() and row[key]:
+        return str(row[key])
+    return default
+
+
+def _backup_corrupt_file(dest: Path) -> None:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup = dest.with_name(f"{dest.stem}.corrupt-{stamp}{dest.suffix}")
+    try:
+        os.replace(dest, backup)
+    except OSError:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_snapshot(conn: sqlite3.Connection, dest: Path) -> dict:
+    snapshot = build_sync_snapshot(conn)
+    payload = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".bill-sync-", suffix=".tmp", dir=str(dest.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, dest)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    except OSError as exc:
+        raise SyncError(f"写入 iCloud 同步文件失败：{exc}") from exc
+    return snapshot
+
+
+def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = None) -> dict:
+    """Pull newer per-field edits & soft-deletes from iCloud JSON into local SQLite.
+
+    If the sync file is corrupt, backs it up and automatically rebuilds a clean
+    snapshot from local SQLite so sync self-heals instead of getting stuck.
     """
     dest = target_path if target_path is not None else default_icloud_sync_path()
     if target_path is None and not icloud_drive_available():
-        return {"exists": False, "merged": 0, "deleted": 0, "remote_exported_at": None}
+        return {"exists": False, "merged": 0, "deleted": 0, "corrupt_rebuilt": False, "remote_exported_at": None}
     if not dest.is_file():
-        return {"exists": False, "merged": 0, "deleted": 0, "remote_exported_at": None}
+        return {"exists": False, "merged": 0, "deleted": 0, "corrupt_rebuilt": False, "remote_exported_at": None}
 
+    corrupt = False
+    raw = None
     try:
         raw = json.loads(dest.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        if not isinstance(raw, dict) or not isinstance(raw.get("transactions"), list):
+            corrupt = True
+    except ValueError:
+        corrupt = True
+    except OSError as exc:
         raise SyncError(f"读取 iCloud 同步文件失败：{exc}") from exc
 
-    if not isinstance(raw, dict) or not isinstance(raw.get("transactions"), list):
-        return {"exists": True, "merged": 0, "deleted": 0, "remote_exported_at": None}
+    if corrupt:
+        _backup_corrupt_file(dest)
+        rebuilt = _atomic_write_snapshot(conn, dest)
+        return {
+            "exists": True,
+            "merged": 0,
+            "deleted": 0,
+            "corrupt_rebuilt": True,
+            "remote_exported_at": rebuilt["exported_at"],
+        }
 
     local_rows = {
         row["dedup_fingerprint"]: row
@@ -117,53 +205,101 @@ def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
             continue
 
         local = local_rows[record_id]
-        remote_ts = _parse_iso_utc(item.get("updated_at"))
-        local_ts = _parse_iso_utc(local["updated_at"])
-        if remote_ts is None:
-            continue
-        if local_ts is not None and remote_ts <= local_ts:
-            continue
-
-        remote_updated_at = str(item["updated_at"]).strip()
-        remote_deleted = 1 if bool(item.get("deleted")) else 0
         direction = local["direction"]
 
-        # Editable fields with validation against product taxonomy
-        user_note = str(item.get("user_note") or "").strip()[:MAX_USER_NOTE_LENGTH]
+        local_cat_ts = _local_col(local, "category_updated_at")
+        local_note_ts = _local_col(local, "note_updated_at")
+        local_refund_ts = _local_col(local, "refund_updated_at")
+        local_del_ts = _local_col(local, "deleted_updated_at")
+
+        remote_cat_ts = _remote_field_ts(item, "category_updated_at")
+        remote_note_ts = _remote_field_ts(item, "note_updated_at")
+        remote_refund_ts = _remote_field_ts(item, "refund_updated_at")
+        remote_del_ts = _remote_field_ts(item, "deleted_updated_at")
 
         confirmed_cat = local["confirmed_category"]
         confirmed_sub = local["confirmed_subcategory"]
         confirmed_income = local["confirmed_income_bucket"]
-
-        if direction == "out":
-            raw_cat = item.get("confirmed_category")
-            raw_sub = item.get("confirmed_subcategory")
-            if raw_cat in MAJORS:
-                confirmed_cat = raw_cat
-                sub_text = (raw_sub or "").strip() if isinstance(raw_sub, str) else ""
-                if is_allowed_subcategory(confirmed_cat, sub_text):
-                    confirmed_sub = sub_text
-                else:
-                    confirmed_sub = DEFAULT_SUB.get(confirmed_cat)
-            elif raw_cat is None:
-                confirmed_cat = None
-                confirmed_sub = None
-        elif direction == "in":
-            raw_bucket = item.get("confirmed_income_bucket")
-            if raw_bucket in INCOME_BUCKETS:
-                confirmed_income = raw_bucket
-            elif raw_bucket is None:
-                confirmed_income = None
-
+        user_note = local["user_note"] if "user_note" in local.keys() and local["user_note"] else ""
         refund_status = local["refund_match_status"]
-        raw_refund_status = item.get("refund_status")
-        if isinstance(raw_refund_status, str) and raw_refund_status in ALLOWED_REFUND_STATUSES:
-            refund_status = raw_refund_status
-
         refund_offset = int(local["refund_offset_cents"] or 0)
-        raw_offset = item.get("refund_offset_cents")
-        if isinstance(raw_offset, int) and not isinstance(raw_offset, bool):
-            refund_offset = max(0, min(int(local["amount_cents"]), raw_offset))
+        deleted_flag = int(local["deleted"]) if "deleted" in local.keys() else 0
+
+        new_cat_ts = local_cat_ts
+        new_note_ts = local_note_ts
+        new_refund_ts = local_refund_ts
+        new_del_ts = local_del_ts
+        changed = False
+
+        # 1. Category / Income bucket field group
+        if _is_later(remote_cat_ts, local_cat_ts):
+            if direction == "out":
+                raw_cat = item.get("confirmed_category")
+                raw_sub = item.get("confirmed_subcategory")
+                if raw_cat in MAJORS:
+                    confirmed_cat = raw_cat
+                    sub_text = (raw_sub or "").strip() if isinstance(raw_sub, str) else ""
+                    confirmed_sub = sub_text if is_allowed_subcategory(confirmed_cat, sub_text) else DEFAULT_SUB.get(confirmed_cat)
+                    new_cat_ts = remote_cat_ts
+                    changed = True
+                elif raw_cat is None and confirmed_cat is not None:
+                    confirmed_cat = None
+                    confirmed_sub = None
+                    new_cat_ts = remote_cat_ts
+                    changed = True
+            elif direction == "in":
+                raw_bucket = item.get("confirmed_income_bucket")
+                if raw_bucket in INCOME_BUCKETS:
+                    confirmed_income = raw_bucket
+                    new_cat_ts = remote_cat_ts
+                    changed = True
+                elif raw_bucket is None and confirmed_income is not None:
+                    confirmed_income = None
+                    new_cat_ts = remote_cat_ts
+                    changed = True
+
+        # 2. User note field group
+        if _is_later(remote_note_ts, local_note_ts):
+            cleaned_note = str(item.get("user_note") or "").strip()[:MAX_USER_NOTE_LENGTH]
+            if cleaned_note != user_note or remote_note_ts != local_note_ts:
+                user_note = cleaned_note
+                new_note_ts = remote_note_ts
+                changed = True
+
+        # 3. Refund status & offset field group
+        if _is_later(remote_refund_ts, local_refund_ts):
+            raw_refund_status = item.get("refund_status")
+            raw_offset = item.get("refund_offset_cents")
+            next_status = refund_status
+            next_offset = refund_offset
+            if isinstance(raw_refund_status, str) and raw_refund_status in ALLOWED_REFUND_STATUSES:
+                next_status = raw_refund_status
+            if isinstance(raw_offset, int) and not isinstance(raw_offset, bool):
+                next_offset = max(0, min(int(local["amount_cents"]), raw_offset))
+            if next_status != refund_status or next_offset != refund_offset:
+                refund_status = next_status
+                refund_offset = next_offset
+                new_refund_ts = remote_refund_ts
+                changed = True
+
+        # 4. Soft-delete field group
+        if _is_later(remote_del_ts, local_del_ts):
+            next_deleted = 1 if bool(item.get("deleted")) else 0
+            if next_deleted != deleted_flag:
+                deleted_flag = next_deleted
+                new_del_ts = remote_del_ts
+                changed = True
+
+        if not changed:
+            continue
+
+        new_updated_at = _max_iso(
+            local["updated_at"],
+            new_cat_ts,
+            new_note_ts,
+            new_refund_ts,
+            new_del_ts,
+        )
 
         conn.execute(
             """
@@ -175,6 +311,10 @@ def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
                 refund_match_status = ?,
                 refund_offset_cents = ?,
                 deleted = ?,
+                category_updated_at = ?,
+                note_updated_at = ?,
+                refund_updated_at = ?,
+                deleted_updated_at = ?,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -185,25 +325,30 @@ def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
                 user_note,
                 refund_status,
                 refund_offset,
-                remote_deleted,
-                remote_updated_at,
+                deleted_flag,
+                new_cat_ts,
+                new_note_ts,
+                new_refund_ts,
+                new_del_ts,
+                new_updated_at,
                 int(local["id"]),
             ),
         )
         merged += 1
-        if remote_deleted:
+        if deleted_flag:
             deleted_count += 1
 
     return {
         "exists": True,
         "merged": merged,
         "deleted": deleted_count,
+        "corrupt_rebuilt": False,
         "remote_exported_at": raw.get("exported_at"),
     }
 
 
 def build_sync_snapshot(conn: sqlite3.Connection) -> dict:
-    """Serialize the full ledger (including soft-delete tombstones) into a versioned JSON dict."""
+    """Serialize the full ledger (including soft-delete tombstones & per-field timestamps)."""
     match_pending(conn)
     rows = conn.execute(
         """
@@ -244,6 +389,10 @@ def build_sync_snapshot(conn: sqlite3.Connection) -> dict:
                 "local_id": int(row["id"]),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
+                "category_updated_at": _local_col(row, "category_updated_at"),
+                "note_updated_at": _local_col(row, "note_updated_at"),
+                "refund_updated_at": _local_col(row, "refund_updated_at"),
+                "deleted_updated_at": _local_col(row, "deleted_updated_at"),
                 "deleted": is_deleted,
                 "platform": row["platform"],
                 "platform_label": PLATFORM_LABELS.get(row["platform"], row["platform"]),
@@ -294,7 +443,7 @@ def build_sync_snapshot(conn: sqlite3.Connection) -> dict:
 
 
 def write_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = None) -> dict:
-    """Merge newer iPhone edits first, then atomically write the unified snapshot to iCloud Drive."""
+    """Merge newer iPhone edits first (self-healing if corrupt), then atomically write."""
     dest = target_path if target_path is not None else default_icloud_sync_path()
     if target_path is None and not icloud_drive_available():
         raise SyncError(
@@ -302,31 +451,11 @@ def write_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
             "请先在「系统设置 → Apple 账户 → iCloud」中开启 iCloud 云盘，或使用「下载同步 JSON」手动拷贝。"
         )
 
-    # CRITICAL ORDER: pull & merge any newer iPhone edits BEFORE writing back,
-    # so Mac's auto-sync never clobbers edits just made on iPhone!
-    merge_info = {"merged": 0, "deleted": 0}
+    merge_info = {"merged": 0, "deleted": 0, "corrupt_rebuilt": False}
     if dest.is_file():
         merge_info = merge_sync_snapshot(conn, dest)
 
-    snapshot = build_sync_snapshot(conn)
-    payload = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
-
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".bill-sync-", suffix=".tmp", dir=str(dest.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, dest)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-    except OSError as exc:
-        raise SyncError(f"写入 iCloud 同步文件失败：{exc}") from exc
-
+    snapshot = _atomic_write_snapshot(conn, dest)
     return {
         "ok": True,
         "path": str(dest),
@@ -337,6 +466,7 @@ def write_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
         "available_months": snapshot["available_months"],
         "merged_from_icloud": merge_info["merged"],
         "deleted_from_icloud": merge_info["deleted"],
+        "corrupt_rebuilt": merge_info["corrupt_rebuilt"],
     }
 
 

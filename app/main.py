@@ -493,10 +493,62 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{start}_to_{end}-bill.xlsx"'},
         )
 
+    @app.get("/api/transactions/deleted")
+    def deleted_transactions():
+        _pull_icloud_if_changed()
+        with session(path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, platform, transacted_at, merchant, description, amount_cents, direction, user_note, updated_at
+                FROM transactions
+                WHERE deleted = 1
+                ORDER BY transacted_at DESC, id DESC
+                """
+            ).fetchall()
+        return {
+            "count": len(rows),
+            "items": [
+                {
+                    "id": int(row["id"]),
+                    "platform": row["platform"],
+                    "transacted_at": row["transacted_at"],
+                    "merchant": row["merchant"] or "",
+                    "description": row["description"] or "",
+                    "amount_cents": int(row["amount_cents"]),
+                    "direction": row["direction"],
+                    "user_note": row["user_note"] or "",
+                    "updated_at": row["updated_at"],
+                }
+                for row in rows
+            ],
+        }
+
+    @app.post("/api/transactions/restore")
+    def restore_transaction(payload: dict = Body(...)):
+        try:
+            tx_id = int(payload.get("tx_id"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="缺少要恢复的流水。") from exc
+        now = utc_now()
+        with session(path) as conn:
+            cur = conn.execute(
+                """
+                UPDATE transactions
+                SET deleted = 0, deleted_updated_at = ?, updated_at = ?
+                WHERE id = ? AND deleted = 1
+                """,
+                (now, now, tx_id),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="没有找到可恢复的已删除流水。")
+        _auto_sync_icloud()
+        return {"ok": True}
+
     @app.get("/api/export/sync-json")
     def export_sync_json():
         import json as _json
 
+        _pull_icloud_if_changed()
         with session(path) as conn:
             snapshot = build_sync_snapshot(conn)
         payload = _json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")

@@ -64,6 +64,10 @@ struct BillTransaction: Codable, Identifiable, Equatable, Hashable {
     let localId: Int
     let createdAt: String
     var updatedAt: String
+    var categoryUpdatedAt: String?
+    var noteUpdatedAt: String?
+    var refundUpdatedAt: String?
+    var deletedUpdatedAt: String?
     var deleted: Bool
 
     let platform: String
@@ -110,6 +114,10 @@ struct BillTransaction: Codable, Identifiable, Equatable, Hashable {
         case localId = "local_id"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case categoryUpdatedAt = "category_updated_at"
+        case noteUpdatedAt = "note_updated_at"
+        case refundUpdatedAt = "refund_updated_at"
+        case deletedUpdatedAt = "deleted_updated_at"
         case deleted
         case platform
         case platformLabel = "platform_label"
