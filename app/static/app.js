@@ -128,8 +128,12 @@ function renderHome(summary) {
     ? `已导入 ${summary.transaction_count} 笔`
     : "还没有流水";
   $("report-total").textContent = summary.transaction_count
-    ? `支出合计 ${yuan(summary.spending_cents, true)} 元`
+    ? `支出合计 ¥${yuan(summary.spending_cents, true)}`
     : "";
+  const heroSpend = $("hero-spending");
+  if (heroSpend) heroSpend.textContent = yuan(summary.spending_cents, true);
+  const heroCount = $("hero-tx-count");
+  if (heroCount) heroCount.textContent = summary.transaction_count ? `共 ${summary.transaction_count} 笔流水` : "暂无流水";
   renderBanner(summary);
   renderCalendar(summary);
   renderMiniCalendar(summary);
@@ -187,12 +191,20 @@ function renderCalendar(summary) {
   }
   const today = new Date();
   const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  const maxSpend = Math.max(0, ...summary.days.map((d) => d.spending_cents || 0));
   summary.days.forEach((day) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "day";
     if (day.count) button.classList.add("has-tx");
     if (day.date === todayKey) button.classList.add("is-today");
+    const spendCents = day.spending_cents || 0;
+    if (spendCents > 0) {
+      const ratio = maxSpend > 0 ? spendCents / maxSpend : 0;
+      if (ratio >= 0.65 || spendCents >= 30000) button.classList.add("spend-high");
+      else if (ratio >= 0.25 || spendCents >= 8000) button.classList.add("spend-mid");
+      else button.classList.add("spend-low");
+    }
     let ariaLabel = day.date;
     if (day.spending_cents > 0) {
       ariaLabel += `，支出 ${yuan(day.spending_cents)} 元`;
@@ -230,10 +242,14 @@ function renderTotals(summary) {
     button.type = "button";
     button.className = "total-card";
     if (state.chartMode === "drill" && $("drill").value === item.key) button.classList.add("is-on");
+    if (!item.cents) button.classList.add("is-zero");
     const name = document.createElement("span");
-    name.textContent = item.key;
+    const dot = document.createElement("i");
+    dot.className = "dot";
+    dot.style.background = COLORS[item.key] || "#8d735b";
+    name.append(dot, document.createTextNode(item.key));
     const amount = document.createElement("strong");
-    amount.textContent = yuan(item.cents, true);
+    amount.textContent = `¥${yuan(item.cents, true)}`;
     button.append(name, amount);
     button.addEventListener("click", () => {
       $("drill").value = item.key;
@@ -330,16 +346,19 @@ function compositionSvg(slices, title, total) {
   const arcs = donutArcs(slices);
   const legend = slices.map((item, index) => {
     const color = item.color || COLORS[item.key] || SUB_COLORS[index % SUB_COLORS.length];
-    return `<li><button type="button" data-slice="${esc(item.key)}"><span><i class="dot" style="background:${color}"></i>${esc(item.key)}</span><span>${yuan(item.cents, true)}</span></button></li>`;
+    const ratio = total > 0 ? Math.min(1, Math.max(0, item.cents / total)) : 0;
+    const pct = (ratio * 100).toFixed(1);
+    const barPct = item.cents > 0 ? Math.max(2, ratio * 100).toFixed(1) : "0";
+    return `<li><button type="button" data-slice="${esc(item.key)}"><div class="legend-row-top"><span class="legend-name"><i class="dot" style="background:${color}"></i>${esc(item.key)}</span><span class="legend-right"><span class="legend-pct">${pct}%</span><span class="legend-amt">¥${yuan(item.cents, true)}</span><span class="legend-chev" aria-hidden="true">›</span></span></div><div class="legend-bar" aria-hidden="true"><span style="width:${barPct}%;background:${color}"></span></div></button></li>`;
   }).join("");
-  return `<div class="chart-layout"><svg viewBox="0 0 240 240" role="img" aria-label="${esc(title)}">${arcs}<text x="120" y="116" text-anchor="middle" font-size="12" fill="#6f6256">${esc(title)}</text><text x="120" y="136" text-anchor="middle" font-size="16" fill="#241c15">${yuan(total, true)}</text></svg><ul class="legend-list">${legend}</ul></div>`;
+  return `<div class="chart-layout"><svg class="donut-svg" viewBox="0 0 240 240" role="img" aria-label="${esc(title)}">${arcs}<text x="120" y="112" text-anchor="middle" font-size="11.5" fill="#6f6256">${esc(title)}</text><text x="120" y="136" text-anchor="middle" font-size="16" font-weight="700" fill="#241c15">¥${yuan(total, true)}</text></svg><ul class="legend-list">${legend}</ul></div>`;
 }
 
 function donutArcs(slices) {
   const total = slices.reduce((sum, item) => sum + item.cents, 0);
   if (slices.length === 1) {
     const color = COLORS[slices[0].key] || SUB_COLORS[0];
-    return `<circle data-slice="${esc(slices[0].key)}" cx="120" cy="120" r="78" fill="none" stroke="${color}" stroke-width="28" tabindex="0" role="button" aria-label="${esc(slices[0].key)} ${yuan(slices[0].cents)} 元"><title>${esc(slices[0].key)} ${yuan(slices[0].cents)} 元</title></circle>`;
+    return `<circle data-slice="${esc(slices[0].key)}" cx="120" cy="120" r="78" fill="none" stroke="${color}" stroke-width="30" tabindex="0" role="button" aria-label="${esc(slices[0].key)} ${yuan(slices[0].cents)} 元"><title>${esc(slices[0].key)} ${yuan(slices[0].cents)} 元</title></circle>`;
   }
   let angle = -Math.PI / 2;
   return slices.map((item, index) => {
@@ -347,10 +366,10 @@ function donutArcs(slices) {
     item.color = color;
     const span = (item.cents / total) * Math.PI * 2;
     const next = angle + span;
-    const gap = Math.min(0.01, span * 0.25);
+    const gap = Math.min(0.032, span * 0.25);
     const path = arcPath(120, 120, 78, angle, Math.max(angle + 0.002, next - gap));
     angle = next;
-    return `<path data-slice="${esc(item.key)}" d="${path}" fill="none" stroke="${color}" stroke-width="28" stroke-linecap="butt" tabindex="0" role="button" aria-label="${esc(item.key)} ${yuan(item.cents)} 元，查看小类"><title>${esc(item.key)} ${yuan(item.cents)} 元</title></path>`;
+    return `<path data-slice="${esc(item.key)}" d="${path}" fill="none" stroke="${color}" stroke-width="30" stroke-linecap="butt" tabindex="0" role="button" aria-label="${esc(item.key)} ${yuan(item.cents)} 元，查看小类"><title>${esc(item.key)} ${yuan(item.cents)} 元</title></path>`;
   }).join("");
 }
 
@@ -365,29 +384,42 @@ function arcPath(cx, cy, radius, start, end) {
 
 function trendSvg(summary) {
   const days = summary.days;
-  const max = Math.max(1, ...days.map((day) => day.spending_cents));
-  const width = 640;
+  const maxCents = Math.max(0, ...days.map((day) => day.spending_cents));
+  if (summary.spending_cents === 0 || maxCents === 0) {
+    return `<div class="chart-empty">这个月还没有支出记录。</div>`;
+  }
+  const width = 560;
   const height = 220;
-  const left = 36;
+  const left = 52;
+  const right = 12;
   const bottom = 28;
-  const top = 16;
-  const innerW = width - left - 8;
+  const top = 28;
+  const innerW = width - left - right;
   const innerH = height - top - bottom;
-  const gap = 3;
+  const gap = 3.5;
   const barW = (innerW - gap * days.length) / days.length;
+  const gridTicks = [0, 0.5, 1];
+  const gridLines = gridTicks.map((ratio) => {
+    const y = top + innerH * (1 - ratio);
+    const valYuan = Math.round((maxCents * ratio) / 100);
+    return `<line x1="${left}" y1="${y.toFixed(1)}" x2="${width - right}" y2="${y.toFixed(1)}" stroke="#ddcfb8" stroke-width="0.75" stroke-dasharray="3 3" /><text x="${left - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="#6f6256">¥${valYuan}</text>`;
+  }).join("");
   const bars = days.map((day, index) => {
-    const h = (day.spending_cents / max) * innerH;
+    const h = (day.spending_cents / maxCents) * innerH;
     const x = left + index * (barW + gap);
     const y = top + innerH - h;
-    return `<rect data-date="${day.date}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${Math.max(barW, 1).toFixed(2)}" height="${Math.max(h, day.spending_cents ? 2 : 0).toFixed(2)}" rx="2" fill="#2c5f8a" tabindex="0" role="button" aria-label="${day.date} 支出 ${yuan(day.spending_cents)} 元"><title>${day.date} 支出 ${yuan(day.spending_cents)} 元</title></rect>`;
+    const barH = day.spending_cents ? Math.max(h, 3) : 0;
+    const barY = day.spending_cents ? top + innerH - barH : top + innerH;
+    return `<rect class="trend-bar" data-date="${day.date}" x="${x.toFixed(2)}" y="${barY.toFixed(2)}" width="${Math.max(barW, 2).toFixed(2)}" height="${barH.toFixed(2)}" rx="3" fill="url(#trend-seal-grad)" tabindex="0" role="button" aria-label="${day.date} 支出 ${yuan(day.spending_cents)} 元"><title>${day.date} 支出 ¥${yuan(day.spending_cents)}</title></rect>`;
   }).join("");
-  const labels = days.filter((day) => day.day === 1 || day.day % 5 === 0).map((day) => {
+  const lastDay = days.length;
+  const labels = days.filter((day) => day.day === 1 || (day.day % 5 === 0 && lastDay - day.day >= 3) || day.day === lastDay).map((day) => {
     const index = day.day - 1;
     const x = left + index * (barW + gap) + barW / 2;
-    return `<text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="middle" font-size="11" fill="#6f6256">${day.day}</text>`;
+    return `<text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="middle" font-size="10.5" fill="#6f6256">${day.day}日</text>`;
   }).join("");
-  const empty = summary.spending_cents === 0 ? `<text x="${width / 2}" y="40" text-anchor="middle" font-size="13" fill="#6f6256">这个月还没有支出</text>` : "";
-  return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="每日支出趋势">${empty}${bars}${labels}</svg>`;
+  const peakLabel = `<text x="${width - right}" y="14" text-anchor="end" font-size="11" fill="#6f6256">单日最高 ¥${yuan(maxCents, true)}</text>`;
+  return `<svg class="trend-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="每日支出趋势"><defs><linearGradient id="trend-seal-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#b9413a" /><stop offset="100%" stop-color="#9c2f2f" /></linearGradient></defs>${peakLabel}${gridLines}${bars}${labels}</svg>`;
 }
 
 function setHomeTab(tab) {
@@ -534,7 +566,13 @@ function renderMiniCalendar(summary) {
     if (spend > 0) {
       const amount = document.createElement("span");
       amount.className = "mini-spend";
-      amount.textContent = yuan(spend);
+      if (spend >= 100000) {
+        amount.textContent = `¥${(spend / 100000).toFixed(1)}k`;
+      } else if (spend % 100 === 0) {
+        amount.textContent = `¥${Math.floor(spend / 100)}`;
+      } else {
+        amount.textContent = `¥${yuan(spend)}`;
+      }
       button.append(amount);
     }
     button.addEventListener("click", () => {
@@ -546,6 +584,7 @@ function renderMiniCalendar(summary) {
 
 let dayDialogDate = null;
 let dayDialogDirty = false;
+let dayDialogReturnFocus = null;
 
 function daySpendingFromSummary(date) {
   const month = (date || "").slice(0, 7);
@@ -585,7 +624,7 @@ async function loadDayDialog(date) {
       body.innerHTML = `<p class="empty">这一天没有导入的账单。</p>`;
       return;
     }
-    body.replaceChildren(transactionList(data.transactions, { showDate: false, editable: true, inDayDialog: true }));
+    body.replaceChildren(transactionList(data.transactions, { showDate: false, detailModal: true, inDayDialog: true }));
   } catch (_err) {
     body.textContent = "加载当天账单失败，请确认本机服务还在运行。";
   }
@@ -594,12 +633,16 @@ async function loadDayDialog(date) {
 async function openDayDialog(date) {
   const dialog = $("day-dialog");
   if (!dialog) return;
+  dayDialogReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   dayDialogDate = date;
   dayDialogDirty = false;
   if (typeof dialog.showModal === "function") {
     if (!dialog.open) dialog.showModal();
   } else {
     dialog.setAttribute("open", "");
+  }
+  if (!document.body.classList.contains("using-keyboard") && document.activeElement && typeof document.activeElement.blur === "function") {
+    document.activeElement.blur();
   }
   document.body.classList.add("dialog-open");
   await loadDayDialog(date);
@@ -616,10 +659,26 @@ function wireDayDialog() {
   dialog.addEventListener("close", () => {
     document.body.classList.remove("dialog-open");
     const shouldRefresh = dayDialogDirty;
+    const returnEl = dayDialogReturnFocus;
     dayDialogDirty = false;
     dayDialogDate = null;
+    dayDialogReturnFocus = null;
+    if (returnEl && returnEl.isConnected) {
+      returnEl.focus({ preventScroll: true });
+    }
     if (shouldRefresh) loadFilteredTransactions();
   });
+}
+
+function wireFocusMode() {
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Tab" || event.key.startsWith("Arrow")) {
+      document.body.classList.add("using-keyboard");
+    }
+  }, true);
+  window.addEventListener("pointerdown", () => {
+    document.body.classList.remove("using-keyboard");
+  }, true);
 }
 
 function wireDateStrip() {
@@ -627,7 +686,305 @@ function wireDateStrip() {
   const nextBtn = $("mini-cal-next");
   if (prevBtn) prevBtn.addEventListener("click", () => shiftMiniCalendar(-1));
   if (nextBtn) nextBtn.addEventListener("click", () => shiftMiniCalendar(1));
+  wireFocusMode();
   wireDayDialog();
+  wireTxDetailDialog();
+}
+
+let txDetailState = null;
+
+function shortDateTitle(dateStr) {
+  const parts = String(dateStr || "").split("-").map(Number);
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return dateStr || "";
+  const [y, m, d] = parts;
+  const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
+  const wd = weekdays[new Date(y, m - 1, d).getDay()] || "";
+  return `${m}月${d}日 周${wd}`;
+}
+
+function dateGroupCards(items, options) {
+  const wrap = document.createElement("div");
+  wrap.className = "day-group-list";
+  const order = [];
+  const map = new Map();
+  items.forEach((tx) => {
+    const dateKey = (tx.transacted_at || "").slice(0, 10) || "未知日期";
+    if (!map.has(dateKey)) {
+      order.push(dateKey);
+      map.set(dateKey, []);
+    }
+    map.get(dateKey).push(tx);
+  });
+  order.forEach((dateKey) => {
+    const groupItems = map.get(dateKey);
+    const daySpend = groupItems
+      .filter((tx) => tx.direction === "out" && tx.counts_as_spending)
+      .reduce((sum, tx) => sum + Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - (tx.refund_offset_cents || 0)))), 0);
+    const dayIncome = groupItems
+      .filter((tx) => tx.direction === "in" && !(tx.refund_status === "confirmed" || tx.refund_status === "partial"))
+      .reduce((sum, tx) => sum + Number(tx.amount_cents || 0), 0);
+    const card = document.createElement("section");
+    card.className = "day-group-card";
+    const head = document.createElement("div");
+    head.className = "day-group-head";
+    const title = document.createElement("strong");
+    title.textContent = shortDateTitle(dateKey);
+    const stats = document.createElement("span");
+    stats.className = "day-group-stats";
+    const isCategoryFiltered = Boolean(
+      (state.filter.direction === "out" && state.filter.expenseCategory)
+      || (state.filter.direction === "in" && state.filter.incomeBucket)
+    );
+    const statParts = [];
+    if (state.filter.direction === "in") {
+      statParts.push(`收入 ¥${yuan(dayIncome, true)}`);
+    } else if (state.filter.direction === "out") {
+      statParts.push(`净支 ¥${yuan(daySpend, true)}`);
+    } else {
+      statParts.push(`净支 ¥${yuan(daySpend, true)}`);
+      if (dayIncome > 0) statParts.push(`收 ¥${yuan(dayIncome, true)}`);
+    }
+    stats.textContent = statParts.join(" · ") + (isCategoryFiltered ? "（仅当前筛选）" : "");
+    head.append(title, stats);
+    card.append(head, transactionList(groupItems, { ...options, showDate: false, detailModal: true }));
+    wrap.append(card);
+  });
+  return wrap;
+}
+
+function detailKvRow(label, value, monospaced = false) {
+  const row = document.createElement("div");
+  row.className = "detail-kv-row";
+  const k = document.createElement("span");
+  k.className = "detail-kv-label";
+  k.textContent = label;
+  const v = document.createElement("span");
+  v.className = monospaced ? "detail-kv-val is-mono" : "detail-kv-val";
+  v.textContent = value;
+  row.append(k, v);
+  return row;
+}
+
+function renderTxDetailBody(tx, options) {
+  const body = $("tx-detail-body");
+  const title = $("tx-detail-title");
+  const meta = $("tx-detail-meta");
+  if (!body) return;
+  if (title) title.textContent = "账单详情";
+  if (meta) meta.textContent = `${tx.platform_label || ""} · ${tx.transacted_at || ""}`;
+  body.replaceChildren();
+
+  const detailOpts = {
+    inDetailDialog: true,
+    inDayDialog: Boolean(options && options.inDayDialog),
+  };
+
+  // 1. Header summary card
+  const hero = document.createElement("section");
+  hero.className = "detail-hero";
+  const merchant = document.createElement("div");
+  merchant.className = "detail-merchant";
+  merchant.textContent = tx.merchant || "（无对方）";
+  const amt = document.createElement("div");
+  amt.className = `detail-amount ${tx.direction === "in" ? "in" : "out"}`;
+  const sign = tx.direction === "in" ? "+" : tx.direction === "out" ? "-" : "";
+  amt.textContent = `${sign}¥${yuan(tx.amount_cents, true)}`;
+  hero.append(merchant, amt);
+  if (tx.direction === "out" && tx.refund_offset_cents > 0) {
+    const net = Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)));
+    const sub = document.createElement("p");
+    sub.className = "meta detail-refund-sub";
+    sub.textContent = `已确认退款抵消 ¥${yuan(tx.refund_offset_cents, true)}，净支出 ¥${yuan(net, true)}`;
+    hero.append(sub);
+  }
+  body.append(hero);
+
+  // 2. Quick review banner (refund pending / suggested category / suggested income)
+  if (tx.refund_pending) {
+    const banner = document.createElement("section");
+    banner.className = "detail-review-banner is-refund";
+    const info = document.createElement("div");
+    info.innerHTML = `<span class="detail-review-kicker">待审核 · 退款</span><div class="detail-review-text">这笔账单有关联的待确认退款</div>`;
+    const link = document.createElement("a");
+    link.className = "detail-review-btn";
+    const month = (tx.transacted_at || "").slice(0, 7) || state.month;
+    link.href = `/review?month=${month}&queue=refund&tx=${tx.id}`;
+    link.textContent = "去处理退款 ›";
+    banner.append(info, link);
+    body.append(banner);
+  } else if (tx.direction === "out" && tx.counts_as_spending && tx.category_origin === "suggested" && tx.category) {
+    const banner = document.createElement("section");
+    banner.className = "detail-review-banner";
+    const info = document.createElement("div");
+    const suggestedText = `${tx.category} / ${tx.subcategory || "其他"}`;
+    info.innerHTML = `<span class="detail-review-kicker">待审核确认</span><div class="detail-review-text">建议归为「${esc(suggestedText)}」</div>`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "detail-review-btn";
+    btn.textContent = "采用并确认";
+    btn.addEventListener("click", () => saveRowCategory("/api/review/category", {
+      tx_id: tx.id,
+      category: tx.category,
+      subcategory: tx.subcategory || "其他",
+      remember: true,
+    }, banner, detailOpts));
+    banner.append(info, btn);
+    body.append(banner);
+  } else if (tx.direction === "in" && tx.income_bucket_origin !== "confirmed" && tx.income_bucket) {
+    const banner = document.createElement("section");
+    banner.className = "detail-review-banner";
+    const info = document.createElement("div");
+    info.innerHTML = `<span class="detail-review-kicker">待审核确认</span><div class="detail-review-text">建议归为「${esc(tx.income_bucket)}」</div>`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "detail-review-btn";
+    btn.textContent = "采用并确认";
+    btn.addEventListener("click", () => saveRowCategory("/api/review/income", {
+      tx_id: tx.id,
+      bucket: tx.income_bucket,
+      whitelist: false,
+    }, banner, detailOpts));
+    banner.append(info, btn);
+    body.append(banner);
+  }
+
+  // 3. Edit category & note card
+  if (tx.direction === "out" || tx.direction === "in") {
+    const editCard = document.createElement("section");
+    editCard.className = "detail-card";
+    const h = document.createElement("h3");
+    h.className = "detail-card-title";
+    h.textContent = tx.direction === "out" ? "分类与备注" : "收入分类与备注";
+    editCard.append(h);
+    const catLabel = document.createElement("p");
+    catLabel.className = "detail-field-label";
+    catLabel.textContent = tx.direction === "out" ? "支出分类" : "收入分类（点选即确认）";
+    editCard.append(catLabel);
+    editCard.append(tx.direction === "in" ? rowIncomeEditor(tx, detailOpts) : rowExpenseEditor(tx, detailOpts));
+    const hr = document.createElement("div");
+    hr.className = "detail-divider";
+    editCard.append(hr);
+    const noteLabel = document.createElement("p");
+    noteLabel.className = "detail-field-label";
+    noteLabel.textContent = "我的备注";
+    editCard.append(noteLabel);
+    editCard.append(rowNoteEditor(tx, detailOpts));
+    body.append(editCard);
+  }
+
+  // 4. Metadata card
+  const metaCard = document.createElement("section");
+  metaCard.className = "detail-card detail-meta-card";
+  metaCard.append(detailKvRow("交易时间", tx.transacted_at || "—", true));
+  metaCard.append(detailKvRow("平台", tx.platform_label || "—"));
+  metaCard.append(detailKvRow("收支类型", tx.direction_label || "—"));
+  let catSummary = "—";
+  if (tx.direction === "out") {
+    if (tx.counts_as_spending) {
+      const suggested = tx.category ? `${tx.category} / ${tx.subcategory || "其他"}` : "";
+      if (tx.category_origin === "confirmed" && suggested) {
+        catSummary = suggested;
+      } else if (suggested) {
+        catSummary = `未分类（建议：${suggested}）`;
+      } else {
+        catSummary = "未分类";
+      }
+    } else {
+      catSummary = tx.platform_category ? `${tx.platform_category}（未计入）` : "未计入";
+    }
+  } else if (tx.direction === "in") {
+    if (tx.income_bucket_origin === "confirmed" && tx.income_bucket) {
+      catSummary = tx.income_bucket;
+    } else if (tx.income_bucket) {
+      catSummary = `待定（建议：${tx.income_bucket}）`;
+    } else {
+      catSummary = "待定";
+    }
+  }
+  metaCard.append(detailKvRow("当前分类", catSummary));
+  if (tx.description) metaCard.append(detailKvRow("商品说明", tx.description));
+  if (tx.status) metaCard.append(detailKvRow("交易状态", tx.status));
+  if (tx.remark) metaCard.append(detailKvRow("原始备注", tx.remark));
+  body.append(metaCard);
+}
+
+async function openTxDetailDialog(tx, options) {
+  const dialog = $("tx-detail-dialog");
+  if (!dialog) return;
+  const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (tx.direction === "out") await loadLedgerSubcategories();
+  txDetailState = { tx, options: options || {}, returnFocus };
+  const notice = $("tx-detail-notice");
+  if (notice) {
+    notice.hidden = true;
+    notice.textContent = "";
+  }
+  renderTxDetailBody(tx, options);
+  if (typeof dialog.showModal === "function") {
+    if (!dialog.open) dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+  }
+  if (!document.body.classList.contains("using-keyboard") && document.activeElement && typeof document.activeElement.blur === "function") {
+    document.activeElement.blur();
+  }
+  document.body.classList.add("dialog-open");
+}
+
+async function refreshTxDetailDialog(feedback) {
+  if (!txDetailState || !txDetailState.tx) return;
+  const { tx, options } = txDetailState;
+  const date = (tx.transacted_at || "").slice(0, 10);
+  if (date) {
+    try {
+      const resp = await fetch(`/api/transactions?start=${date}&end=${date}&direction=all`);
+      if (resp.ok) {
+        const data = await resp.json();
+        const updated = (data.transactions || []).find((row) => row.id === tx.id);
+        if (updated) {
+          txDetailState.tx = updated;
+          if (updated.direction === "out") await loadLedgerSubcategories();
+          renderTxDetailBody(updated, options);
+        }
+      }
+    } catch (_err) {
+      // Keep current rendered view if reload fails.
+    }
+  }
+  const notice = $("tx-detail-notice");
+  if (notice && feedback) {
+    notice.hidden = false;
+    notice.className = "banner ok";
+    notice.textContent = feedback;
+  }
+}
+
+function wireTxDetailDialog() {
+  const dialog = $("tx-detail-dialog");
+  const closeBtn = $("tx-detail-close");
+  if (!dialog) return;
+  if (closeBtn) closeBtn.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  dialog.addEventListener("close", () => {
+    const dayDlg = $("day-dialog");
+    if (!dayDlg || !dayDlg.open) {
+      document.body.classList.remove("dialog-open");
+    }
+    const prevState = txDetailState;
+    txDetailState = null;
+    if (prevState) {
+      let target = prevState.returnFocus;
+      if ((!target || !target.isConnected) && prevState.tx && prevState.tx.id != null) {
+        const scope = (dayDlg && dayDlg.open) ? dayDlg : $("filter-list");
+        if (scope) target = scope.querySelector(`[data-tx-id="${prevState.tx.id}"]`);
+      }
+      if (target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    }
+  });
 }
 
 async function selectDay(date) {
@@ -643,8 +1000,24 @@ function transactionList(items, options) {
 
 function transactionItem(tx, options) {
   const showDate = Boolean(options && options.showDate);
+  const detailModal = Boolean(options && options.detailModal);
   const li = document.createElement("li");
-  li.className = showDate ? "tx tx-dated" : "tx";
+  if (detailModal) {
+    li.className = "tx tx-readonly";
+    li.dataset.txId = String(tx.id);
+    li.tabIndex = 0;
+    li.setAttribute("role", "button");
+    const open = () => openTxDetailDialog(tx, options);
+    li.addEventListener("click", open);
+    li.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        open();
+      }
+    });
+  } else {
+    li.className = showDate ? "tx tx-dated" : "tx";
+  }
   const time = document.createElement("time");
   if (showDate && tx.transacted_at) {
     time.textContent = `${tx.transacted_at.slice(5, 10)} ${tx.time}`;
@@ -660,7 +1033,9 @@ function transactionItem(tx, options) {
   desc.textContent = tx.description || "";
   const tags = document.createElement("div");
   tags.className = "tags";
-  tags.append(tag(tx.platform_label), tag(tx.direction_label));
+  if (detailModal) tags.append(time);
+  tags.append(tag(tx.platform_label));
+  if (!detailModal) tags.append(tag(tx.direction_label));
   if (tx.counts_as_spending) {
     tags.append(tag(tx.category ? `${tx.category} / ${tx.subcategory || "其他"}` : "未分类"));
     if (tx.category_origin === "suggested") tags.append(tag("建议"));
@@ -683,9 +1058,13 @@ function transactionItem(tx, options) {
   if (tx.cross_platform) tags.append(tag("可能与另一平台重复", "flag"));
   if (isOffsetRefund) tags.append(tag("退款 / 已冲减", "refund"));
   else if (tx.refund_status === "partial") tags.append(tag(`已确认部分退款 ${yuan(tx.refund_offset_cents)}`, "refund"));
-  else if (tx.refund_pending) pendingRefund = refundReviewLink(tx);
+  else if (tx.refund_pending) {
+    if (detailModal) tags.append(tag("退款待确认", "refund"));
+    else pendingRefund = refundReviewLink(tx);
+  }
   if (!tx.counts_as_spending && tx.direction === "out") tags.append(tag("未计入"));
-  body.append(who, desc);
+  body.append(who);
+  if (tx.description && tx.description !== tx.merchant) body.append(desc);
   if (tx.user_note) {
     const noteLine = document.createElement("div");
     noteLine.className = "row-note-text";
@@ -709,7 +1088,9 @@ function transactionItem(tx, options) {
     original.textContent = yuan(tx.amount_cents);
     money.append(original);
   } else {
-    money.textContent = yuan(tx.amount_cents);
+    money.textContent = detailModal
+      ? `${tx.direction === "in" ? "+" : tx.direction === "out" ? "-" : ""}¥${yuan(tx.amount_cents)}`
+      : yuan(tx.amount_cents);
     if (tx.direction === "out" && tx.refund_offset_cents > 0) {
       const isFullRefund = tx.refund_offset_cents >= tx.amount_cents;
       const refundNote = document.createElement("span");
@@ -718,17 +1099,27 @@ function transactionItem(tx, options) {
       money.append(refundNote);
     }
   }
-  if (options && options.editable && (tx.direction === "in" || tx.direction === "out")) {
-    const control = rowCategoryToggle(tx, options);
-    const noteControl = rowNoteToggle(tx, options);
-    rowActions.append(control.toggle, noteControl.toggle);
-    body.append(control.editor);
-    body.append(noteControl.editor);
-  }
-  // 「退款待确认」 stays at the far right of the tag row, after 「改分类」 and 「备注」.
+  // 「退款待确认」 stays at the far right of the tag row on non-detail lists.
   if (pendingRefund) rowActions.append(pendingRefund);
   if (rowActions.childElementCount) tagsRow.append(rowActions);
-  li.append(time, body, money);
+  if (detailModal) {
+    const dot = document.createElement("span");
+    dot.className = "tx-dot";
+    dot.setAttribute("aria-hidden", "true");
+    dot.style.background = tx.direction === "in"
+      ? "var(--moss)"
+      : (COLORS[tx.category || "未分类"] || COLORS["未分类"]);
+    const right = document.createElement("div");
+    right.className = "tx-right";
+    const chev = document.createElement("span");
+    chev.className = "tx-chev";
+    chev.setAttribute("aria-hidden", "true");
+    chev.textContent = "›";
+    right.append(money, chev);
+    li.append(dot, body, right);
+  } else {
+    li.append(time, body, money);
+  }
   return li;
 }
 
@@ -748,9 +1139,11 @@ async function loadLedgerSubcategories() {
 
 async function saveRowCategory(url, payload, actions, options) {
   const inDayDialog = Boolean(options && options.inDayDialog);
+  const inDetailDialog = Boolean(options && options.inDetailDialog);
   const controls = [...actions.querySelectorAll("button, select, input")];
   controls.forEach((node) => { node.disabled = true; });
   const notice = $("filter-notice");
+  const detailNotice = $("tx-detail-notice");
   let result = {};
   try {
     const response = await fetch(url, {
@@ -761,7 +1154,11 @@ async function saveRowCategory(url, payload, actions, options) {
     if (!response.ok) {
       const message = await readError(response);
       controls.forEach((node) => { node.disabled = false; });
-      if (inDayDialog) {
+      if (inDetailDialog && detailNotice) {
+        detailNotice.hidden = false;
+        detailNotice.className = "banner err";
+        detailNotice.textContent = message;
+      } else if (inDayDialog) {
         window.alert(message);
       } else {
         notice.hidden = false;
@@ -774,7 +1171,11 @@ async function saveRowCategory(url, payload, actions, options) {
   } catch (_err) {
     controls.forEach((node) => { node.disabled = false; });
     const message = "没有连上本机服务，请确认工作台还在运行。";
-    if (inDayDialog) {
+    if (inDetailDialog && detailNotice) {
+      detailNotice.hidden = false;
+      detailNotice.className = "banner err";
+      detailNotice.textContent = message;
+    } else if (inDayDialog) {
       window.alert(message);
     } else {
       notice.hidden = false;
@@ -810,6 +1211,16 @@ async function saveRowCategory(url, payload, actions, options) {
     if (miniSummary) renderMiniCalendar(miniSummary);
     syncDateStrip();
   }
+  if (inDetailDialog) {
+    if (inDayDialog && dayDialogDate) {
+      dayDialogDirty = true;
+      await loadDayDialog(dayDialogDate);
+    } else {
+      await loadFilteredTransactions();
+    }
+    await refreshTxDetailDialog(feedback);
+    return;
+  }
   if (inDayDialog && dayDialogDate) {
     dayDialogDirty = true;
     await loadDayDialog(dayDialogDate);
@@ -827,25 +1238,6 @@ async function saveRowCategory(url, payload, actions, options) {
     notice.className = "banner ok";
     notice.textContent = feedback;
   }
-}
-
-function rowNoteToggle(tx, options) {
-  const hasNote = Boolean(tx.user_note);
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.className = hasNote ? "tag row-edit-toggle has-note" : "tag row-edit-toggle";
-  const closedLabel = hasNote ? "改备注" : "备注";
-  toggle.textContent = closedLabel;
-  toggle.setAttribute("aria-expanded", "false");
-  const editor = rowNoteEditor(tx, options);
-  editor.hidden = true;
-  toggle.addEventListener("click", () => {
-    const opening = editor.hidden;
-    editor.hidden = !opening;
-    toggle.setAttribute("aria-expanded", opening ? "true" : "false");
-    toggle.textContent = opening ? "收起" : closedLabel;
-  });
-  return { toggle, editor };
 }
 
 function rowNoteEditor(tx, options) {
@@ -896,9 +1288,11 @@ function rowNoteEditor(tx, options) {
 
 async function saveRowNote(txId, userNote, actions, options) {
   const inDayDialog = Boolean(options && options.inDayDialog);
+  const inDetailDialog = Boolean(options && options.inDetailDialog);
   const controls = [...actions.querySelectorAll("button, input")];
   controls.forEach((node) => { node.disabled = true; });
   const notice = $("filter-notice");
+  const detailNotice = $("tx-detail-notice");
   try {
     const response = await fetch("/api/transactions/note", {
       method: "POST",
@@ -908,7 +1302,11 @@ async function saveRowNote(txId, userNote, actions, options) {
     if (!response.ok) {
       const message = await readError(response);
       controls.forEach((node) => { node.disabled = false; });
-      if (inDayDialog) {
+      if (inDetailDialog && detailNotice) {
+        detailNotice.hidden = false;
+        detailNotice.className = "banner err";
+        detailNotice.textContent = message;
+      } else if (inDayDialog) {
         window.alert(message);
       } else {
         notice.hidden = false;
@@ -920,7 +1318,11 @@ async function saveRowNote(txId, userNote, actions, options) {
   } catch (_err) {
     controls.forEach((node) => { node.disabled = false; });
     const message = "没有连上本机服务，请确认工作台还在运行。";
-    if (inDayDialog) {
+    if (inDetailDialog && detailNotice) {
+      detailNotice.hidden = false;
+      detailNotice.className = "banner err";
+      detailNotice.textContent = message;
+    } else if (inDayDialog) {
       window.alert(message);
     } else {
       notice.hidden = false;
@@ -929,29 +1331,22 @@ async function saveRowNote(txId, userNote, actions, options) {
     }
     return;
   }
+  if (inDetailDialog) {
+    if (inDayDialog && dayDialogDate) {
+      dayDialogDirty = true;
+      await loadDayDialog(dayDialogDate);
+    } else {
+      await loadFilteredTransactions();
+    }
+    await refreshTxDetailDialog(userNote ? "已保存备注。" : "已清空备注。");
+    return;
+  }
   if (inDayDialog && dayDialogDate) {
     dayDialogDirty = true;
     await loadDayDialog(dayDialogDate);
     return;
   }
   await loadFilteredTransactions();
-}
-
-function rowCategoryToggle(tx, options) {
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.className = "tag row-edit-toggle";
-  toggle.textContent = "改分类";
-  toggle.setAttribute("aria-expanded", "false");
-  const editor = tx.direction === "in" ? rowIncomeEditor(tx, options) : rowExpenseEditor(tx, options);
-  editor.hidden = true;
-  toggle.addEventListener("click", () => {
-    const opening = editor.hidden;
-    editor.hidden = !opening;
-    toggle.setAttribute("aria-expanded", opening ? "true" : "false");
-    toggle.textContent = opening ? "收起" : "改分类";
-  });
-  return { toggle, editor };
 }
 
 function rowIncomeEditor(tx, options) {
@@ -2611,7 +3006,7 @@ async function loadFilteredTransactions() {
     if (data.transactions.some((tx) => tx.direction === "out")) await loadLedgerSubcategories();
     renderIncomeCategories(data);
     renderExpenseCategories(data);
-    const prefix = `当前筛选小计（仅当前筛选口径，不影响上方总览）：共 ${data.count} 笔`;
+    const prefix = `当前筛选小计（原始金额口径，不影响上方总览）：共 ${data.count} 笔`;
     if (data.direction === "in") {
       subtotal.textContent = `${prefix} · 收入合计 ${yuan(data.in_cents, true)} 元`;
     } else if (data.direction === "out") {
@@ -2623,7 +3018,7 @@ async function loadFilteredTransactions() {
       host.innerHTML = `<p class="empty">当前筛选条件下没有账单。</p>`;
       return;
     }
-    host.replaceChildren(transactionList(data.transactions, { showDate: true, editable: true }));
+    host.replaceChildren(dateGroupCards(data.transactions, { detailModal: true }));
   } catch (_err) {
     notice.hidden = false;
     notice.className = "banner err";
