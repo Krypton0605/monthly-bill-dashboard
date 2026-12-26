@@ -21,8 +21,8 @@ _INCOME_TABLES = ("transactions", "counterparty_whitelist")
 _KNOWN_INCOME_CLAUSES = (
     "IN ('待定', '人情往来', '退款或AA冲减', '外快', '内部转账/还款')",
     "IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '内部转账/还款')",
+    "IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '余额宝收入', '内部转账/还款')",
 )
-_INCOME_TARGET_MARKER = "余额宝收入"
 
 _OLD_SUBCATEGORY_IN = """IN (
             '早餐', '午餐', '晚餐', '水果', '零食', '餐饮其他', '日用', '服饰',
@@ -101,7 +101,7 @@ def _migrate_existing_constraints(path: Path) -> None:
             income_widened = _widen_income_on(conn)
             subcategory_changed = _widen_subcategories_on(conn)
             subcategory_changed = _relax_subcategory_checks_on(conn) or subcategory_changed
-            _widen_rule_match_types_on(conn)
+            match_type_widened = _widen_rule_match_types_on(conn)
             # 只在这次真的从旧 CHECK 升上来时订正历史数据。当前库每次启动都再跑一遍，
             # 会把用户后来改回的「住房」或「内部转账/还款」盖掉。
             if _schema_version(conn) < DATA_MIGRATION_VERSION:
@@ -109,9 +109,10 @@ def _migrate_existing_constraints(path: Path) -> None:
                     _remap_clear_water_fee(conn)
                 if income_widened:
                     _backfill_yuebao_income(conn)
-            violations = list(conn.execute("PRAGMA foreign_key_check"))
-            if violations:
-                raise RuntimeError(f"迁移后外键检查失败：{violations!r}")
+            if income_widened or subcategory_changed or match_type_widened:
+                violations = list(conn.execute("PRAGMA foreign_key_check"))
+                if violations:
+                    raise RuntimeError(f"迁移后外键检查失败：{violations!r}")
             conn.commit()
         except Exception:
             conn.rollback()
@@ -129,48 +130,64 @@ def _cleanup_obsolete_taxonomy(conn: sqlite3.Connection) -> None:
     obsolete = list(OBSOLETE_SUBCATEGORIES)
     placeholders = ", ".join("?" for _ in obsolete)
 
-    conn.execute(
+    has_obsolete_tx = conn.execute(
         f"""
-        UPDATE transactions
-        SET confirmed_category = NULL,
-            confirmed_subcategory = NULL,
-            updated_at = ?
+        SELECT 1 FROM transactions
         WHERE confirmed_subcategory IN ({placeholders})
+           OR suggested_subcategory IN ({placeholders})
+           OR (confirmed_category IS NOT NULL AND confirmed_subcategory IS NULL)
+        LIMIT 1
         """,
-        (now, *obsolete),
-    )
-    conn.execute(
-        f"""
-        UPDATE transactions
-        SET suggested_category = NULL,
-            suggested_subcategory = NULL,
-            suggestion_confidence = 0,
-            updated_at = ?
-        WHERE suggested_subcategory IN ({placeholders})
-        """,
-        (now, *obsolete),
-    )
-    # confirmed major with no subcategory should not linger as half-confirmed
-    conn.execute(
-        """
-        UPDATE transactions
-        SET confirmed_category = NULL,
-            confirmed_subcategory = NULL,
-            updated_at = ?
-        WHERE confirmed_category IS NOT NULL
-          AND confirmed_subcategory IS NULL
-        """,
-        (now,),
-    )
-
-    if "merchant_rules" in tables:
+        (*obsolete, *obsolete),
+    ).fetchone()
+    if has_obsolete_tx:
         conn.execute(
             f"""
-            DELETE FROM merchant_rules
-            WHERE subcategory IN ({placeholders})
+            UPDATE transactions
+            SET confirmed_category = NULL,
+                confirmed_subcategory = NULL,
+                updated_at = ?
+            WHERE confirmed_subcategory IN ({placeholders})
             """,
-            obsolete,
+            (now, *obsolete),
         )
+        conn.execute(
+            f"""
+            UPDATE transactions
+            SET suggested_category = NULL,
+                suggested_subcategory = NULL,
+                suggestion_confidence = 0,
+                updated_at = ?
+            WHERE suggested_subcategory IN ({placeholders})
+            """,
+            (now, *obsolete),
+        )
+        # confirmed major with no subcategory should not linger as half-confirmed
+        conn.execute(
+            """
+            UPDATE transactions
+            SET confirmed_category = NULL,
+                confirmed_subcategory = NULL,
+                updated_at = ?
+            WHERE confirmed_category IS NOT NULL
+              AND confirmed_subcategory IS NULL
+            """,
+            (now,),
+        )
+
+    if "merchant_rules" in tables:
+        has_obsolete_rule = conn.execute(
+            f"SELECT 1 FROM merchant_rules WHERE subcategory IN ({placeholders}) LIMIT 1",
+            obsolete,
+        ).fetchone()
+        if has_obsolete_rule:
+            conn.execute(
+                f"""
+                DELETE FROM merchant_rules
+                WHERE subcategory IN ({placeholders})
+                """,
+                obsolete,
+            )
 
 
 def _schema_version(conn: sqlite3.Connection) -> int:
@@ -249,7 +266,7 @@ def _widen_income_on(conn: sqlite3.Connection) -> bool:
     pending = [
         name
         for name in _INCOME_TABLES
-        if name in tables and _INCOME_TARGET_MARKER not in tables[name]
+        if name in tables and _NEW_INCOME_IN not in tables[name]
     ]
     if not pending:
         return False
@@ -322,18 +339,19 @@ def _relax_subcategory_checks_on(conn: sqlite3.Connection) -> bool:
     return changed
 
 
-def _widen_rule_match_types_on(conn: sqlite3.Connection) -> None:
+def _widen_rule_match_types_on(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='merchant_rules'"
     ).fetchone()
     if row is None or not row[0]:
-        return
+        return False
     sql = row[0]
     if _MATCH_TYPE_TARGET_MARKER in sql:
-        return
+        return False
     if _OLD_MATCH_TYPE_CHECK not in sql:
         raise RuntimeError("无法安全扩展 merchant_rules 的匹配方式约束，建表语句与预期不符。")
     _rebuild_table(conn, "merchant_rules", sql.replace(_OLD_MATCH_TYPE_CHECK, _NEW_MATCH_TYPE_CHECK))
+    return True
 
 
 def _rebuild_table(conn: sqlite3.Connection, name: str, create_sql: str) -> None:
@@ -437,6 +455,13 @@ def _backfill_merchant_categories(conn: sqlite3.Connection) -> None:
                suggested_category, suggested_subcategory
         FROM transactions
         WHERE direction = 'out'
+          AND (
+            instr(ifnull(merchant, ''), '上海公共交通卡股份有限公司') > 0
+            OR instr(ifnull(merchant, ''), '高德打车') > 0
+            OR instr(ifnull(merchant, ''), '中国移动') > 0
+            OR instr(ifnull(description, ''), '中国移动') > 0
+            OR instr(ifnull(remark, ''), '中国移动') > 0
+          )
         """
     ).fetchall()
     for row in rows:

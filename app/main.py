@@ -247,7 +247,14 @@ def create_app(
             raise HTTPException(status_code=400, detail="缺少要分类的流水。") from exc
         try:
             with session(path) as conn:
-                confirm_income(conn, tx_id, payload.get("bucket") or "", bool(payload.get("whitelist")))
+                user_note = payload.get("user_note") if "user_note" in payload else None
+                confirm_income(
+                    conn,
+                    tx_id,
+                    payload.get("bucket") or "",
+                    bool(payload.get("whitelist")),
+                    user_note=user_note,
+                )
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
         return {"ok": True}

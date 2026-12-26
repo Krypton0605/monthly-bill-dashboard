@@ -958,7 +958,37 @@ function rowIncomeEditor(tx, options) {
   const actions = document.createElement("div");
   actions.className = "actions row-edit";
   actions.dataset.rowEdit = "income";
-  ["人情往来", "退款或AA冲减", "外快", "生活费", "余额宝收入", "内部转账/还款"].forEach((bucket) => {
+
+  const otherNote = document.createElement("input");
+  otherNote.type = "text";
+  otherNote.maxLength = 500;
+  otherNote.placeholder = "填写其他收入名称/备注（可选）";
+  otherNote.setAttribute("aria-label", "其他收入名称或备注");
+  otherNote.value = tx.user_note || "";
+  const isCurrentOther = tx.income_bucket_origin === "confirmed" && tx.income_bucket === "其他";
+  otherNote.hidden = !isCurrentOther;
+
+  const saveOther = document.createElement("button");
+  saveOther.type = "button";
+  saveOther.textContent = "保存分类";
+  saveOther.hidden = !isCurrentOther;
+
+  const submitOther = () => saveRowCategory("/api/review/income", {
+    tx_id: tx.id,
+    bucket: "其他",
+    whitelist: false,
+    user_note: otherNote.value,
+  }, actions, options);
+
+  saveOther.addEventListener("click", submitOther);
+  otherNote.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      submitOther();
+    }
+  });
+
+  ["人情往来", "退款或AA冲减", "外快", "生活费", "余额宝收入", "内部转账/还款", "其他"].forEach((bucket) => {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = bucket;
@@ -966,14 +996,23 @@ function rowIncomeEditor(tx, options) {
       button.className = "is-current";
       button.setAttribute("aria-pressed", "true");
     }
-    // No whitelist here: a row change only touches this one bill.
-    button.addEventListener("click", () => saveRowCategory("/api/review/income", {
-      tx_id: tx.id,
-      bucket,
-      whitelist: false,
-    }, actions, options));
+    if (bucket === "其他") {
+      button.addEventListener("click", () => {
+        otherNote.hidden = false;
+        saveOther.hidden = false;
+        otherNote.focus();
+      });
+    } else {
+      // No whitelist here: a row change only touches this one bill.
+      button.addEventListener("click", () => saveRowCategory("/api/review/income", {
+        tx_id: tx.id,
+        bucket,
+        whitelist: false,
+      }, actions, options));
+    }
     actions.append(button);
   });
+  actions.append(otherNote, saveOther);
   return actions;
 }
 
@@ -1344,6 +1383,9 @@ function categoryCard(item, subs) {
     }, actions));
     actions.append(accept);
   }
+  if (item.user_note) {
+    card.append(fineNote(`备注：${item.user_note}`));
+  }
   card.append(actions);
   return card;
 }
@@ -1360,6 +1402,9 @@ function incomeCard(item) {
   const hint = document.createElement("p");
   hint.className = "fine";
   hint.textContent = `当前建议：${item.income_bucket || "待定"}`;
+  if (item.user_note) {
+    card.append(fineNote(`备注：${item.user_note}`));
+  }
   const actions = document.createElement("div");
   actions.className = "actions";
   const whitelist = document.createElement("label");
@@ -1367,18 +1412,56 @@ function incomeCard(item) {
   const box = document.createElement("input");
   box.type = "checkbox";
   whitelist.append(box, document.createTextNode(" 以后这个对方都按这个记"));
-  ["人情往来", "退款或AA冲减", "外快", "生活费", "余额宝收入", "内部转账/还款"].forEach((bucket) => {
+
+  const otherNote = document.createElement("input");
+  otherNote.type = "text";
+  otherNote.maxLength = 500;
+  otherNote.placeholder = "填写其他收入名称/备注（可选）";
+  otherNote.setAttribute("aria-label", "其他收入名称或备注");
+  otherNote.value = item.user_note || "";
+  otherNote.hidden = true;
+
+  const saveOther = document.createElement("button");
+  saveOther.type = "button";
+  saveOther.textContent = "保存分类";
+  saveOther.hidden = true;
+
+  const submitOther = () => postReview("/api/review/income", {
+    tx_id: item.id,
+    bucket: "其他",
+    whitelist: box.checked,
+    user_note: otherNote.value,
+  }, actions);
+
+  saveOther.addEventListener("click", submitOther);
+  otherNote.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      submitOther();
+    }
+  });
+
+  ["人情往来", "退款或AA冲减", "外快", "生活费", "余额宝收入", "内部转账/还款", "其他"].forEach((bucket) => {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = bucket;
     if (item.income_bucket === bucket) button.className = "is-suggested";
-    button.addEventListener("click", () => postReview("/api/review/income", {
-      tx_id: item.id,
-      bucket,
-      whitelist: box.checked,
-    }, actions));
+    if (bucket === "其他") {
+      button.addEventListener("click", () => {
+        otherNote.hidden = false;
+        saveOther.hidden = false;
+        otherNote.focus();
+      });
+    } else {
+      button.addEventListener("click", () => postReview("/api/review/income", {
+        tx_id: item.id,
+        bucket,
+        whitelist: box.checked,
+      }, actions));
+    }
     actions.append(button);
   });
+  actions.append(otherNote, saveOther);
   card.append(hint, actions, whitelist);
   return card;
 }
@@ -1641,48 +1724,7 @@ function wireImport() {
   });
 }
 
-function showClosedState() {
-  $("home-view").hidden = true;
-  $("import-view").hidden = true;
-  $("review-view").hidden = true;
-  $("settings-view").hidden = true;
-  const closed = $("closed-view");
-  if (closed) closed.hidden = false;
-  const actions = document.querySelector(".top-actions");
-  if (actions) actions.hidden = true;
-}
-
-async function quitWorkbench() {
-  const button = $("quit-btn");
-  if (!button) return;
-  button.disabled = true;
-  button.textContent = "正在关闭…";
-  try {
-    const response = await fetch("/api/shutdown", { method: "POST" });
-    if (!response.ok) {
-      const detail = await readError(response);
-      button.disabled = false;
-      button.textContent = "退出工作台";
-      const alert = $("home-alert");
-      if (alert && !$("home-view").hidden) {
-        alert.hidden = false;
-        alert.className = "banner err";
-        alert.textContent = detail;
-      } else {
-        window.alert(detail);
-      }
-      return;
-    }
-    showClosedState();
-    window.close();
-  } catch (_err) {
-    showClosedState();
-  }
-}
-
 function wireChrome() {
-  const quitBtn = $("quit-btn");
-  if (quitBtn) quitBtn.addEventListener("click", quitWorkbench);
   wireMonthPicker();
   wireExportDialog();
   wireHomeTabs();

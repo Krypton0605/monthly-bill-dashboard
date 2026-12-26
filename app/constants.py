@@ -122,6 +122,7 @@ INCOME_BUCKETS: tuple[str, ...] = (
     "生活费",
     "余额宝收入",
     "内部转账/还款",
+    "其他",
 )
 
 # (pattern, category, subcategory, priority[, match_type]).

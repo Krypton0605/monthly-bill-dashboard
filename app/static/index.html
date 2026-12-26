@@ -26,7 +26,6 @@
         <a id="review-link" class="chip chip-review" href="/review?queue=refund">待审核 <strong id="review-count">0</strong></a>
         <a id="import-link" class="chip chip-import" href="/import">导入</a>
         <button type="button" id="export-btn" class="chip" aria-haspopup="dialog" aria-controls="export-dialog">导出</button>
-        <button type="button" id="quit-btn" class="chip chip-quit" title="停止本机服务并退出工作台">退出工作台</button>
       </div>
     </header>
 
@@ -268,14 +267,6 @@
         <button type="button" class="month-dialog-confirm" id="month-confirm">确认</button>
       </div>
     </dialog>
-
-    <main id="closed-view" hidden>
-      <section class="panel import-panel">
-        <h2>工作台已安全关闭</h2>
-        <p class="lead">本机服务已停止，所有流水与确认过的分类都留在 <code>data/workbench.sqlite</code> 里。</p>
-        <p class="fine">现在可以直接关闭这个浏览器标签页；下次要用时，双击「月末账单工作台」重新打开即可。</p>
-      </section>
-    </main>
 
     <footer class="foot">本地工作台 · 邮箱授权码只留在这台电脑 · 不上传账单文件</footer>
   </div>

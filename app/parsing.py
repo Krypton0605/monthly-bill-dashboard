@@ -18,8 +18,6 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
-from openpyxl import load_workbook
-
 MAX_SCAN_ROWS = 400
 # WeChat's own note: 充值/提现/理财通/零钱通/信用卡还款 count as 中性交易
 # even when the 收/支 cell still says 支出 or 收入.
@@ -122,6 +120,8 @@ def parse_wechat_xlsx(data: bytes) -> ParseResult:
     Also accepts an Alipay CSV that someone re-saved as .xlsx, since that
     happens often when opening the file in WPS or Excel first.
     """
+    from openpyxl import load_workbook
+
     try:
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception as exc:

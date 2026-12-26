@@ -186,6 +186,7 @@ def test_income_buckets_include_living_allowance():
         "生活费",
         "余额宝收入",
         "内部转账/还款",
+        "其他",
     )
 
 
@@ -736,44 +737,35 @@ def test_shutdown_endpoint_triggers_callback_once(tmp_path):
         assert len(calls) == 1
 
 
-def test_desktop_app_bundle_and_quit_button_present():
-    import plistlib
+def test_desktop_app_bundle_and_quit_button_removed():
+    import json
 
     html = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    assert 'id="quit-btn"' in html
-    assert 'id="closed-view"' in html
+    css = (ROOT / "app" / "static" / "styles.css").read_text(encoding="utf-8")
+    js = (ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="quit-btn"' not in html
+    assert 'id="closed-view"' not in html
+    assert ".chip-quit" not in css
+    assert "quitWorkbench" not in js
+    assert "showClosedState" not in js
     assert "styles.css?v=40" in html
     assert "app.js?v=43" in html
 
-    bundle = ROOT / "月末账单工作台.app"
-    executable = bundle / "Contents" / "MacOS" / "WorkbenchLauncher"
-    icon = bundle / "Contents" / "Resources" / "AppIcon.icns"
-    plist_path = bundle / "Contents" / "Info.plist"
-    assert executable.is_file()
-    assert executable.stat().st_mode & 0o111
-    assert icon.is_file() and icon.read_bytes()[:4] == b"icns"
-    with plist_path.open("rb") as fh:
-        info = plistlib.load(fh)
-    assert "WorkbenchProjectRoot" not in info
-    joined = " ".join(value for value in info.values() if isinstance(value, str))
-    assert "/Users/" not in joined
-    assert "/home/" not in joined
+    conf_path = ROOT / "src-tauri" / "tauri.conf.json"
+    conf = json.loads(conf_path.read_text(encoding="utf-8"))
+    assert conf["productName"] == "月末账单工作台"
+    assert conf["identifier"] == "local.krypton.billworkbench"
+    assert conf["bundle"]["resources"]["resources/sidecar"] == "sidecar"
+    conf_text = conf_path.read_text(encoding="utf-8")
+    assert "/Users/" not in conf_text
+    assert "/home/" not in conf_text
+    import base64
 
-    swift = (ROOT / "scripts" / "macos_launcher.swift").read_text(encoding="utf-8")
-    resolver = swift.split("func resolveProjectRoot", 1)[1].split("func startBackend", 1)[0]
-    assert "bundleURL.deletingLastPathComponent()" in resolver
-    assert "WorkbenchProjectRoot" not in resolver
-    assert "fileURLWithPath" not in resolver
-    assert "NSWindow" not in swift
-    assert "setupControlWindow" not in swift
-
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("build_mac_app", ROOT / "scripts" / "build_mac_app.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    assert module.launcher_project_root(bundle) == ROOT.resolve()
-    assert "WorkbenchProjectRoot" not in (ROOT / "scripts" / "build_mac_app.py").read_text(encoding="utf-8")
+    icons = ROOT / "src-tauri" / "icons"
+    icns = base64.b64decode((icons / "icon.icns.b64").read_text(encoding="ascii"))
+    png = base64.b64decode((icons / "icon.png.b64").read_text(encoding="ascii"))
+    assert icns[:4] == b"icns"
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_merchant_normalization_in_category_and_income_review(client):

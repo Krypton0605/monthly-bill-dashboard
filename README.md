@@ -19,13 +19,22 @@
 
 需要 Python 3.11 或更新版本。macOS 和 Windows 都用下面的虚拟环境。数据文件会出现在仓库里的 `data/workbench.sqlite`，只留在这台电脑上。
 
-## macOS 桌面启动（推荐）
+## macOS 桌面 App（Tauri，推荐）
 
-双击仓库根目录里的 `月末账单工作台.app`（可拖到程序坞，或按住 `Command + Option` 拖到桌面创建替身；不要直接把 `.app` 本体移出项目目录）：
+桌面版是 Tauri 打包的独立窗口 App，不开浏览器、不手动起服务。构建需要 Node/npm、Rust（`~/.cargo/bin` 在 PATH 里）和 Python 虚拟环境：
 
-- 打开时后台静默拉起本机服务并直接用默认浏览器打开 `http://127.0.0.1:8765`，数据库固定指向 `data/workbench.sqlite`。
-- 用完后在网页右上角点「退出工作台」，或在 Dock 图标右键「退出」，都会立即停止服务并释放端口。
-- 如需重新构建 `.app` 包：`.venv/bin/python scripts/build_mac_app.py`。
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+npm install
+PATH="$HOME/.cargo/bin:$PATH" npm run build:mac
+```
+
+- 构建产物在 `src-tauri/target/release/bundle/macos/月末账单工作台.app`，复制到「应用程序」后双击打开即可（桌面可留替身）。
+- 未签名被 macOS 拦截时，右键点 `.app` 选「打开」，再点一次「打开」；不要关闭系统安全设置。
+- 数据库固定在 `~/Library/Application Support/local.krypton.billworkbench/workbench.sqlite`，不写进 App 包内；首次启动若该目录还没有库，会从旧的 `data/workbench.sqlite` 复制迁移，原文件保留作备份。
+- 关窗口或按 `Cmd + Q` 即退出，后台服务随之停止，不残留进程。
+- App 图标在仓库里以 base64 文本存放（`src-tauri/icons/*.b64`），`npm run build:mac` 会先运行 `scripts/prepare_icons.py` 把它们解码成 `icon.icns` / `icon.png` 再打包。
 
 ## macOS 或 Linux（命令行）
 
