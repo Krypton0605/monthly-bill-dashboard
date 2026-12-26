@@ -75,7 +75,7 @@ def build_summary(conn: sqlite3.Connection, month: str) -> dict:
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),
@@ -173,6 +173,7 @@ def build_summary(conn: sqlite3.Connection, month: str) -> dict:
             """
             SELECT DISTINCT substr(transacted_at, 1, 7) AS month
             FROM transactions
+            WHERE deleted = 0
             ORDER BY month
             """
         ).fetchall()
@@ -245,7 +246,7 @@ def build_category_orders(conn: sqlite3.Connection, month: str, category: str, s
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),
@@ -281,7 +282,7 @@ def build_day(conn: sqlite3.Connection, day: str) -> dict:
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),
@@ -384,7 +385,7 @@ def build_transactions_filter(
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE transacted_at >= ? AND transacted_at < ?
+            WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
               AND direction = ?
             ORDER BY transacted_at DESC, id DESC
             """,
@@ -394,7 +395,7 @@ def build_transactions_filter(
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE transacted_at >= ? AND transacted_at < ?
+            WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
               AND direction != 'neutral'
             ORDER BY transacted_at DESC, id DESC
             """,
@@ -534,7 +535,7 @@ def build_review(conn: sqlite3.Connection, month: str, queue: str) -> dict:
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),

@@ -836,6 +836,11 @@ body.dialog-open { overflow: hidden; }
 #export-dialog .filter-dates input { flex: 1 1 0; min-width: 0; }
 #export-dialog .month-dialog-actions { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 #export-dialog .banner { margin: 0; }
+.export-sync-section { margin-top: 10px; padding-top: 12px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 6px; }
+.export-sync-section .fine { margin: 0; }
+.export-sync-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.export-sync-download { text-decoration: none; display: inline-flex; align-items: center; font-size: 13px; }
+.sync-status-err { color: var(--seal); }
 
 /* Row actions: segmented control (two buttons share one outer frame) */
 .row-actions > button.row-edit-toggle.tag { border-radius: 0; }

@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     import_batch_id INTEGER NOT NULL REFERENCES import_batches(id),
     dedup_fingerprint TEXT NOT NULL UNIQUE,
     source_row INTEGER,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (suggested_category IS NULL OR suggested_category IN ('衣', '食', '住', '行', '其他')),
