@@ -5,8 +5,6 @@ from __future__ import annotations
 import io
 import sqlite3
 
-from openpyxl import Workbook
-
 from app.constants import DIRECTION_LABELS
 from app.reporting import build_summary, build_transactions_filter
 
@@ -44,19 +42,19 @@ def export_markdown(conn: sqlite3.Connection, month: str) -> str:
             lines.append(f"| {item['key']} / {sub['key']} | {_yuan(sub['cents'])} |")
     lines.extend(["", "## 外快", ""])
     if summary["side_income"]:
-        lines.extend(["| 日期 | 对方 | 说明 | 金额（元） |", "| --- | --- | --- | ---: |"])
+        lines.extend(["| 日期 | 对方 | 说明 | 金额（元） | 备注 |", "| --- | --- | --- | ---: | --- |"])
         for item in summary["side_income"]:
             lines.append(
-                f"| {item['date']} | {_md_cell(item['merchant'] or '（无对方）')} | {_md_cell(item['description'] or '')} | {_yuan(item['amount_cents'])} |"
+                f"| {item['date']} | {_md_cell(item['merchant'] or '（无对方）')} | {_md_cell(item['description'] or '')} | {_yuan(item['amount_cents'])} | {_md_cell(item.get('user_note') or '')} |"
             )
     else:
         lines.append("这个月还没有已确认的外快。")
     lines.extend(["", "## 余额宝收入", ""])
     if summary.get("yuebao_income"):
-        lines.extend(["| 日期 | 对方 | 说明 | 金额（元） |", "| --- | --- | --- | ---: |"])
+        lines.extend(["| 日期 | 对方 | 说明 | 金额（元） | 备注 |", "| --- | --- | --- | ---: | --- |"])
         for item in summary["yuebao_income"]:
             lines.append(
-                f"| {item['date']} | {_md_cell(item['merchant'] or '（无对方）')} | {_md_cell(item['description'] or '')} | {_yuan(item['amount_cents'])} |"
+                f"| {item['date']} | {_md_cell(item['merchant'] or '（无对方）')} | {_md_cell(item['description'] or '')} | {_yuan(item['amount_cents'])} | {_md_cell(item.get('user_note') or '')} |"
             )
     else:
         lines.append("这个月还没有余额宝收入。")
@@ -65,6 +63,8 @@ def export_markdown(conn: sqlite3.Connection, month: str) -> str:
 
 
 def export_excel(conn: sqlite3.Connection, month: str) -> bytes:
+    from openpyxl import Workbook
+
     summary = build_summary(conn, month)
     review = summary["review"]
     workbook = Workbook()
@@ -80,13 +80,13 @@ def export_excel(conn: sqlite3.Connection, month: str) -> bytes:
         for sub in item["subs"]:
             categories.append([item["key"], sub["key"], _yuan(sub["cents"])])
     side = workbook.create_sheet("外快")
-    side.append(["日期", "对方", "说明", "金额（元）", "平台"])
+    side.append(["日期", "对方", "说明", "金额（元）", "平台", "备注"])
     for item in summary["side_income"]:
-        side.append([item["date"], item["merchant"], item["description"], _yuan(item["amount_cents"]), item["platform_label"]])
+        side.append([item["date"], item["merchant"], item["description"], _yuan(item["amount_cents"]), item["platform_label"], item.get("user_note") or ""])
     yuebao = workbook.create_sheet("余额宝收入")
-    yuebao.append(["日期", "对方", "说明", "金额（元）", "平台"])
+    yuebao.append(["日期", "对方", "说明", "金额（元）", "平台", "备注"])
     for item in summary.get("yuebao_income") or []:
-        yuebao.append([item["date"], item["merchant"], item["description"], _yuan(item["amount_cents"]), item["platform_label"]])
+        yuebao.append([item["date"], item["merchant"], item["description"], _yuan(item["amount_cents"]), item["platform_label"], item.get("user_note") or ""])
     note = workbook.create_sheet("说明")
     note.append(["月份", month])
     note.append(["支出净额（元）", _yuan(summary["spending_cents"])])
@@ -248,6 +248,8 @@ def export_range_excel(
     data = _range_export_data(
         conn, start_date, end_date, direction, income_bucket, expense_category, expense_subcategory
     )
+    from openpyxl import Workbook
+
     workbook = Workbook()
     summary = workbook.active
     summary.title = "汇总"

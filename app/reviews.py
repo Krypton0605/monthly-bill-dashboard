@@ -70,7 +70,13 @@ def confirm_category(
     return {"updated_count": len(target_ids), "remembered_merchant": normalized}
 
 
-def confirm_income(conn: sqlite3.Connection, tx_id: int, bucket: str, whitelist: bool) -> None:
+def confirm_income(
+    conn: sqlite3.Connection,
+    tx_id: int,
+    bucket: str,
+    whitelist: bool,
+    user_note: str | None = None,
+) -> None:
     if bucket not in INCOME_BUCKETS:
         raise ReviewError("收入分类不在约定的几种里。")
     row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
@@ -80,15 +86,30 @@ def confirm_income(conn: sqlite3.Connection, tx_id: int, bucket: str, whitelist:
         raise ReviewError("这笔是支出，请在分类里处理。")
     if row["direction"] == "neutral":
         raise ReviewError("中性交易（不计收支）不需要分类，也不会计入收支。")
+    cleaned_note: str | None = None
+    if user_note is not None:
+        cleaned_note = str(user_note or "").strip()
+        if len(cleaned_note) > MAX_USER_NOTE_LENGTH:
+            raise ReviewError(f"备注最多 {MAX_USER_NOTE_LENGTH} 个字。")
     now = utc_now()
-    conn.execute(
-        """
-        UPDATE transactions
-        SET confirmed_income_bucket = ?, suggested_income_bucket = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (bucket, bucket, now, tx_id),
-    )
+    if cleaned_note is not None:
+        conn.execute(
+            """
+            UPDATE transactions
+            SET confirmed_income_bucket = ?, suggested_income_bucket = ?, user_note = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (bucket, bucket, cleaned_note, now, tx_id),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE transactions
+            SET confirmed_income_bucket = ?, suggested_income_bucket = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (bucket, bucket, now, tx_id),
+        )
     merchant = normalize_merchant(row["merchant"])
     if whitelist and merchant:
         _write_whitelist(conn, merchant, row["platform"], bucket, now)

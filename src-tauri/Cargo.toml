@@ -1,0 +1,17 @@
+[package]
+name = "bill-workbench-desktop"
+version = "1.0.0"
+description = "月末官方账单整理工作台 macOS 桌面应用"
+edition = "2021"
+
+[lib]
+name = "bill_workbench_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+rfd = "0.15"
+libc = "0.2"

@@ -1,0 +1,13 @@
+{
+  "name": "bill-workbench-desktop",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build:sidecar": ".venv/bin/python scripts/build_sidecar.py",
+    "tauri": "tauri",
+    "build:mac": ".venv/bin/python scripts/build_sidecar.py && tauri build --bundles app"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

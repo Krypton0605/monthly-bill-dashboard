@@ -143,6 +143,7 @@ def build_summary(conn: sqlite3.Connection, month: str) -> dict:
                     "amount_cents": row["amount_cents"],
                     "platform": row["platform"],
                     "platform_label": PLATFORM_LABELS.get(row["platform"], row["platform"]),
+                    "user_note": row["user_note"] if "user_note" in row.keys() and row["user_note"] else "",
                 }
             )
         elif row["confirmed_income_bucket"] == "余额宝收入":
@@ -157,6 +158,7 @@ def build_summary(conn: sqlite3.Connection, month: str) -> dict:
                     "amount_cents": row["amount_cents"],
                     "platform": row["platform"],
                     "platform_label": PLATFORM_LABELS.get(row["platform"], row["platform"]),
+                    "user_note": row["user_note"] if "user_note" in row.keys() and row["user_note"] else "",
                 }
             )
 

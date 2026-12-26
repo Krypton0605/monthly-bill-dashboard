@@ -116,9 +116,6 @@ button, input, select, a { font: inherit; color: inherit; }
 
 .chip-review { border-color: #e2c2b4; }
 .chip-import { background: var(--ink); color: #f6efe4; border-color: var(--ink); }
-.chip-quit { cursor: pointer; color: var(--muted); }
-.chip-quit:hover { border-color: var(--seal); color: var(--seal); }
-.chip-quit:disabled { opacity: 0.6; cursor: progress; }
 .chip[aria-current="page"] { box-shadow: inset 0 0 0 1px var(--seal); }
 
 .panel {

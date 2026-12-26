@@ -83,11 +83,11 @@ CREATE TABLE IF NOT EXISTS transactions (
     ),
     CHECK (
         suggested_income_bucket IS NULL
-        OR suggested_income_bucket IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '余额宝收入', '内部转账/还款')
+        OR suggested_income_bucket IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '余额宝收入', '内部转账/还款', '其他')
     ),
     CHECK (
         confirmed_income_bucket IS NULL
-        OR confirmed_income_bucket IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '余额宝收入', '内部转账/还款')
+        OR confirmed_income_bucket IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '余额宝收入', '内部转账/还款', '其他')
     )
 );
 
@@ -128,7 +128,7 @@ CREATE TABLE IF NOT EXISTS counterparty_whitelist (
     counterparty TEXT NOT NULL,
     platform TEXT,
     income_bucket TEXT NOT NULL CHECK (
-        income_bucket IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '余额宝收入', '内部转账/还款')
+        income_bucket IN ('待定', '人情往来', '退款或AA冲减', '外快', '生活费', '余额宝收入', '内部转账/还款', '其他')
     ),
     note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
