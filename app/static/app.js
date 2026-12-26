@@ -219,7 +219,7 @@ function renderCalendar(summary) {
       extra.textContent = yuan(day.side_income_cents);
       button.append(extra);
     }
-    button.addEventListener("click", () => selectDay(day.date));
+    button.addEventListener("click", () => openDayDialog(day.date));
     calendar.append(button);
   });
 }
@@ -635,15 +635,7 @@ function wireDateStrip() {
 }
 
 async function selectDay(date) {
-  state.selectedDate = date;
-  syncDateStrip();
-  if (state.summary) {
-    renderCalendar(state.summary);
-    renderMiniCalendar(state.summary);
-  }
-  if (state.chartMode === "trend") renderChart();
-  setHomeTab("ledger");
-  await loadFilteredTransactions();
+  await openDayDialog(date);
 }
 
 function transactionList(items, options) {
