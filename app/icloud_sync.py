@@ -19,7 +19,7 @@ import json
 import os
 import sqlite3
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.constants import DEFAULT_SUB, INCOME_BUCKETS, MAJORS, PLATFORM_LABELS, is_allowed_subcategory
@@ -107,13 +107,53 @@ def _max_iso(*values: str | None) -> str:
     return best_str or utc_now()
 
 
-def _remote_field_ts(item: dict, field_key: str) -> str:
-    """Return per-field timestamp, falling back to updated_at only for legacy snapshots."""
+def next_later_iso(*timestamps: str | None) -> str:
+    """Return a UTC millisecond ISO-8601 timestamp strictly later than all given timestamps."""
+    now_str = utc_now()
+    now_dt = _parse_iso_utc(now_str)
+    max_dt = now_dt
+    bumped = False
+    for val in timestamps:
+        dt = _parse_iso_utc(val)
+        if dt is not None and (max_dt is None or dt >= max_dt):
+            max_dt = dt
+            bumped = True
+    if bumped and max_dt is not None:
+        later = max_dt + timedelta(milliseconds=1)
+        return later.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return now_str
+
+
+def remote_deleted_timestamp(record_id: str, target_path: Path | None = None) -> str | None:
+    """Look up a record's deleted_updated_at / updated_at in the sync file (best-effort)."""
+    dest = target_path if target_path is not None else default_icloud_sync_path()
+    if target_path is None and not icloud_drive_available():
+        return None
+    if not dest.is_file():
+        return None
+    try:
+        raw = json.loads(dest.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("transactions"), list):
+            return None
+        for item in raw["transactions"]:
+            if isinstance(item, dict) and item.get("id") == record_id:
+                return _max_iso(item.get("deleted_updated_at"), item.get("updated_at"))
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _remote_field_ts(item: dict, field_key: str) -> tuple[str, bool]:
+    """Return (timestamp, is_explicit_field_ts).
+
+    When the per-field timestamp key is absent (legacy format), returns
+    (updated_at, False) so merge logic applies conservative non-clobbering rules.
+    """
     if field_key in item:
         val = item.get(field_key)
-        return str(val).strip() if isinstance(val, str) else ""
+        return (str(val).strip() if isinstance(val, str) else "", True)
     val = item.get("updated_at")
-    return str(val).strip() if isinstance(val, str) else ""
+    return (str(val).strip() if isinstance(val, str) else "", False)
 
 
 def _local_col(row: sqlite3.Row, key: str, default: str = "") -> str:
@@ -212,10 +252,10 @@ def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
         local_refund_ts = _local_col(local, "refund_updated_at")
         local_del_ts = _local_col(local, "deleted_updated_at")
 
-        remote_cat_ts = _remote_field_ts(item, "category_updated_at")
-        remote_note_ts = _remote_field_ts(item, "note_updated_at")
-        remote_refund_ts = _remote_field_ts(item, "refund_updated_at")
-        remote_del_ts = _remote_field_ts(item, "deleted_updated_at")
+        remote_cat_ts, has_cat_ts = _remote_field_ts(item, "category_updated_at")
+        remote_note_ts, has_note_ts = _remote_field_ts(item, "note_updated_at")
+        remote_refund_ts, has_refund_ts = _remote_field_ts(item, "refund_updated_at")
+        remote_del_ts, has_del_ts = _remote_field_ts(item, "deleted_updated_at")
 
         confirmed_cat = local["confirmed_category"]
         confirmed_sub = local["confirmed_subcategory"]
@@ -232,17 +272,20 @@ def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
         changed = False
 
         # 1. Category / Income bucket field group
-        if _is_later(remote_cat_ts, local_cat_ts):
+        # Legacy files without category_updated_at never overwrite/clear already-confirmed local categories.
+        cat_compare_local = local_cat_ts if has_cat_ts else _max_iso(local_cat_ts, local["updated_at"])
+        if _is_later(remote_cat_ts, cat_compare_local):
             if direction == "out":
                 raw_cat = item.get("confirmed_category")
                 raw_sub = item.get("confirmed_subcategory")
                 if raw_cat in MAJORS:
-                    confirmed_cat = raw_cat
-                    sub_text = (raw_sub or "").strip() if isinstance(raw_sub, str) else ""
-                    confirmed_sub = sub_text if is_allowed_subcategory(confirmed_cat, sub_text) else DEFAULT_SUB.get(confirmed_cat)
-                    new_cat_ts = remote_cat_ts
-                    changed = True
-                elif raw_cat is None and confirmed_cat is not None:
+                    if has_cat_ts or confirmed_cat is None:
+                        confirmed_cat = raw_cat
+                        sub_text = (raw_sub or "").strip() if isinstance(raw_sub, str) else ""
+                        confirmed_sub = sub_text if is_allowed_subcategory(confirmed_cat, sub_text) else DEFAULT_SUB.get(confirmed_cat)
+                        new_cat_ts = remote_cat_ts
+                        changed = True
+                elif has_cat_ts and raw_cat is None and confirmed_cat is not None:
                     confirmed_cat = None
                     confirmed_sub = None
                     new_cat_ts = remote_cat_ts
@@ -250,24 +293,34 @@ def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
             elif direction == "in":
                 raw_bucket = item.get("confirmed_income_bucket")
                 if raw_bucket in INCOME_BUCKETS:
-                    confirmed_income = raw_bucket
-                    new_cat_ts = remote_cat_ts
-                    changed = True
-                elif raw_bucket is None and confirmed_income is not None:
+                    if has_cat_ts or confirmed_income is None:
+                        confirmed_income = raw_bucket
+                        new_cat_ts = remote_cat_ts
+                        changed = True
+                elif has_cat_ts and raw_bucket is None and confirmed_income is not None:
                     confirmed_income = None
                     new_cat_ts = remote_cat_ts
                     changed = True
 
         # 2. User note field group
-        if _is_later(remote_note_ts, local_note_ts):
+        # Legacy files without note_updated_at only apply non-empty notes and never clear existing local notes.
+        note_compare_local = local_note_ts if has_note_ts else _max_iso(local_note_ts, local["updated_at"])
+        if _is_later(remote_note_ts, note_compare_local):
             cleaned_note = str(item.get("user_note") or "").strip()[:MAX_USER_NOTE_LENGTH]
-            if cleaned_note != user_note or remote_note_ts != local_note_ts:
+            if has_note_ts:
+                if cleaned_note != user_note or remote_note_ts != local_note_ts:
+                    user_note = cleaned_note
+                    new_note_ts = remote_note_ts
+                    changed = True
+            elif cleaned_note and cleaned_note != user_note:
                 user_note = cleaned_note
                 new_note_ts = remote_note_ts
                 changed = True
 
         # 3. Refund status & offset field group
-        if _is_later(remote_refund_ts, local_refund_ts):
+        # Legacy files without refund_updated_at never overwrite/clear locally confirmed refunds.
+        refund_compare_local = local_refund_ts if has_refund_ts else _max_iso(local_refund_ts, local["updated_at"])
+        if _is_later(remote_refund_ts, refund_compare_local):
             raw_refund_status = item.get("refund_status")
             raw_offset = item.get("refund_offset_cents")
             next_status = refund_status
@@ -276,16 +329,22 @@ def merge_sync_snapshot(conn: sqlite3.Connection, target_path: Path | None = Non
                 next_status = raw_refund_status
             if isinstance(raw_offset, int) and not isinstance(raw_offset, bool):
                 next_offset = max(0, min(int(local["amount_cents"]), raw_offset))
-            if next_status != refund_status or next_offset != refund_offset:
+            local_has_confirmed_refund = refund_status in {"confirmed", "partial"} or refund_offset > 0
+            remote_has_confirmed_refund = next_status in {"confirmed", "partial"} or next_offset > 0
+            allow_refund_merge = has_refund_ts or (not local_has_confirmed_refund and remote_has_confirmed_refund)
+            if allow_refund_merge and (next_status != refund_status or next_offset != refund_offset):
                 refund_status = next_status
                 refund_offset = next_offset
                 new_refund_ts = remote_refund_ts
                 changed = True
 
         # 4. Soft-delete field group
-        if _is_later(remote_del_ts, local_del_ts):
+        # Legacy files without deleted_updated_at only propagate explicit deleted=True when newer.
+        del_compare_local = local_del_ts if has_del_ts else _max_iso(local_del_ts, local["updated_at"])
+        if _is_later(remote_del_ts, del_compare_local):
             next_deleted = 1 if bool(item.get("deleted")) else 0
-            if next_deleted != deleted_flag:
+            allow_del_merge = has_del_ts or (next_deleted == 1 and deleted_flag == 0)
+            if allow_del_merge and next_deleted != deleted_flag:
                 deleted_flag = next_deleted
                 new_del_ts = remote_del_ts
                 changed = True

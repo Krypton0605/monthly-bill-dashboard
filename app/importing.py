@@ -54,13 +54,25 @@ class ImportOutcome:
         }
 
 
-def import_bytes(db_path: Path, filename: str, data: bytes, password: str | None) -> ImportOutcome:
+def import_bytes(
+    db_path: Path,
+    filename: str,
+    data: bytes,
+    password: str | None,
+    sync_path: Path | None = None,
+) -> ImportOutcome:
     parsed = parse_upload(filename, data, password)
     with session(db_path) as conn:
-        return _apply(conn, parsed, filename, data)
+        return _apply(conn, parsed, filename, data, sync_path=sync_path)
 
 
-def _apply(conn: sqlite3.Connection, parsed: ParseResult, filename: str, data: bytes) -> ImportOutcome:
+def _apply(
+    conn: sqlite3.Connection,
+    parsed: ParseResult,
+    filename: str,
+    data: bytes,
+    sync_path: Path | None = None,
+) -> ImportOutcome:
     now = utc_now()
     rules = conn.execute(
         "SELECT * FROM merchant_rules WHERE enabled = 1"
@@ -188,17 +200,25 @@ def _apply(conn: sqlite3.Connection, parsed: ParseResult, filename: str, data: b
             )
         except sqlite3.IntegrityError:
             existing = conn.execute(
-                "SELECT id, deleted FROM transactions WHERE dedup_fingerprint = ?",
+                "SELECT id, deleted, deleted_updated_at, updated_at FROM transactions WHERE dedup_fingerprint = ?",
                 (fingerprint,),
             ).fetchone()
             if existing is not None and int(existing["deleted"] or 0) == 1:
+                from app.icloud_sync import next_later_iso, remote_deleted_timestamp
+
+                remote_del_ts = remote_deleted_timestamp(fingerprint, sync_path)
+                revive_ts = next_later_iso(
+                    existing["deleted_updated_at"],
+                    existing["updated_at"],
+                    remote_del_ts,
+                )
                 conn.execute(
                     """
                     UPDATE transactions
                     SET deleted = 0, deleted_updated_at = ?, updated_at = ?, import_batch_id = ?
                     WHERE id = ?
                     """,
-                    (now, now, batch_id, int(existing["id"])),
+                    (revive_ts, revive_ts, batch_id, int(existing["id"])),
                 )
                 inserted_ids.append(int(existing["id"]))
                 continue

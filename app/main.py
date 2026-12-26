@@ -23,10 +23,13 @@ from app.exporting import export_excel, export_markdown, export_range_excel, exp
 from app.icloud_sync import (
     SYNC_FILENAME,
     SyncError,
+    _atomic_write_snapshot,
     build_sync_snapshot,
     default_icloud_sync_path,
     get_sync_status,
     merge_sync_snapshot,
+    next_later_iso,
+    remote_deleted_timestamp,
     write_sync_snapshot,
 )
 from app.importing import import_bytes
@@ -123,6 +126,14 @@ def create_app(
         try:
             with session(path) as conn:
                 info = merge_sync_snapshot(conn, app.state.icloud_sync_path)
+                if info.get("merged", 0) > 0:
+                    # Immediately rewrite the unified DB state to iCloud so iPhone sees the merged result right away
+                    dest = (
+                        app.state.icloud_sync_path
+                        if app.state.icloud_sync_path is not None
+                        else default_icloud_sync_path()
+                    )
+                    _atomic_write_snapshot(conn, dest)
             app.state.last_seen_sync_stat = _current_sync_file_stat()
             if info.get("merged", 0) > 0:
                 app.state.last_sync_state = {
@@ -419,7 +430,13 @@ def create_app(
         try:
             with session(path) as conn:
                 filename, data = pending_file(conn, path, mail_id)
-            outcome = import_bytes(path, filename, data, payload.get("password") or None)
+            outcome = import_bytes(
+                path,
+                filename,
+                data,
+                payload.get("password") or None,
+                sync_path=app.state.icloud_sync_path,
+            )
             with session(path) as conn:
                 mark_imported(conn, mail_id)
         except (ReviewError, ParseError) as exc:
@@ -529,18 +546,23 @@ def create_app(
             tx_id = int(payload.get("tx_id"))
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail="缺少要恢复的流水。") from exc
-        now = utc_now()
         with session(path) as conn:
-            cur = conn.execute(
+            row = conn.execute(
+                "SELECT id, dedup_fingerprint, deleted, deleted_updated_at, updated_at FROM transactions WHERE id = ?",
+                (tx_id,),
+            ).fetchone()
+            if row is None or int(row["deleted"] or 0) != 1:
+                raise HTTPException(status_code=404, detail="没有找到可恢复的已删除流水。")
+            remote_del_ts = remote_deleted_timestamp(row["dedup_fingerprint"], app.state.icloud_sync_path)
+            restore_ts = next_later_iso(row["deleted_updated_at"], row["updated_at"], remote_del_ts)
+            conn.execute(
                 """
                 UPDATE transactions
                 SET deleted = 0, deleted_updated_at = ?, updated_at = ?
                 WHERE id = ? AND deleted = 1
                 """,
-                (now, now, tx_id),
+                (restore_ts, restore_ts, tx_id),
             )
-            if cur.rowcount == 0:
-                raise HTTPException(status_code=404, detail="没有找到可恢复的已删除流水。")
         _auto_sync_icloud()
         return {"ok": True}
 
@@ -598,7 +620,13 @@ def create_app(
         if len(payload) > 32 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="文件超过 32MB。请按月导出后再导入。")
         try:
-            outcome = import_bytes(path, file.filename or "upload", payload, password or None)
+            outcome = import_bytes(
+                path,
+                file.filename or "upload",
+                payload,
+                password or None,
+                sync_path=app.state.icloud_sync_path,
+            )
         except ParseError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
         _auto_sync_icloud()

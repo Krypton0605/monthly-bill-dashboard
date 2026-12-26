@@ -265,10 +265,16 @@ final class LedgerStore: ObservableObject {
 
         if let isDeleted = deleted, tx.deleted != isDeleted {
             tx.deleted = isDeleted
-            tx.deletedUpdatedAt = now
+            let delTs = isDeleted ? now : Self.nextLaterISO(tx.deletedUpdatedAt, tx.updatedAt)
+            tx.deletedUpdatedAt = delTs
+            if Self.isLater(delTs, than: now) {
+                tx.updatedAt = delTs
+            } else {
+                tx.updatedAt = now
+            }
+        } else {
+            tx.updatedAt = now
         }
-
-        tx.updatedAt = now
         snap.transactions[idx] = tx
         snap.exportedAt = now
         snap.source = "ios-workbench"
@@ -389,47 +395,78 @@ final class LedgerStore: ObservableObject {
 
     /// Merge two versions of the same transaction independently per field group:
     /// category, user_note, refund, and deleted — so editing one field never clobbers another.
+    /// Legacy records lacking per-field timestamps never overwrite locally confirmed categories or refunds.
     static func mergeTransaction(local: BillTransaction, remote: BillTransaction) -> BillTransaction {
         var merged = remote
 
-        let localCatTs = local.categoryUpdatedAt ?? local.updatedAt
-        let remoteCatTs = remote.categoryUpdatedAt ?? remote.updatedAt
-        if isLater(localCatTs, than: remoteCatTs) {
-            merged.confirmedCategory = local.confirmedCategory
-            merged.confirmedSubcategory = local.confirmedSubcategory
-            merged.suggestedCategory = local.suggestedCategory
-            merged.suggestedSubcategory = local.suggestedSubcategory
-            merged.effectiveCategory = local.effectiveCategory
-            merged.effectiveSubcategory = local.effectiveSubcategory
-            merged.confirmedIncomeBucket = local.confirmedIncomeBucket
-            merged.suggestedIncomeBucket = local.suggestedIncomeBucket
-            merged.effectiveIncomeBucket = local.effectiveIncomeBucket
-            merged.categoryUpdatedAt = localCatTs
+        // 1. Category / income bucket
+        let hasLocalCatTs = local.categoryUpdatedAt != nil
+        let hasRemoteCatTs = remote.categoryUpdatedAt != nil
+        if hasLocalCatTs && hasRemoteCatTs {
+            if isLater(local.categoryUpdatedAt ?? "", than: remote.categoryUpdatedAt ?? "") {
+                applyCategory(from: local, to: &merged)
+            }
+        } else if hasLocalCatTs && !hasRemoteCatTs {
+            // Local has explicit per-field timestamp; keep local unless remote has a newer confirmed value & local is unconfirmed
+            if !(local.confirmedCategory == nil && local.confirmedIncomeBucket == nil &&
+                 (remote.confirmedCategory != nil || remote.confirmedIncomeBucket != nil) &&
+                 isLater(remote.updatedAt, than: local.updatedAt)) {
+                applyCategory(from: local, to: &merged)
+            }
+        } else if !hasLocalCatTs && hasRemoteCatTs {
+            // Remote has explicit per-field timestamp; keep remote unless remote is empty and local is confirmed
+            if remote.confirmedCategory == nil && remote.confirmedIncomeBucket == nil &&
+                (local.confirmedCategory != nil || local.confirmedIncomeBucket != nil) &&
+                isLater(local.updatedAt, than: remote.updatedAt) {
+                applyCategory(from: local, to: &merged)
+            }
+        } else {
+            // Both legacy: never overwrite a confirmed category with nil
+            let localConfirmed = local.confirmedCategory != nil || local.confirmedIncomeBucket != nil
+            let remoteConfirmed = remote.confirmedCategory != nil || remote.confirmedIncomeBucket != nil
+            if (localConfirmed && !remoteConfirmed) || (localConfirmed == remoteConfirmed && isLater(local.updatedAt, than: remote.updatedAt)) {
+                applyCategory(from: local, to: &merged)
+            }
         }
 
+        // 2. User note
         let localNoteTs = local.noteUpdatedAt ?? local.updatedAt
         let remoteNoteTs = remote.noteUpdatedAt ?? remote.updatedAt
-        if isLater(localNoteTs, than: remoteNoteTs) {
+        if local.noteUpdatedAt != nil {
+            if isLater(localNoteTs, than: remoteNoteTs) {
+                merged.userNote = local.userNote
+                merged.noteUpdatedAt = local.noteUpdatedAt
+            }
+        } else if !local.userNote.isEmpty && isLater(local.updatedAt, than: remoteNoteTs) {
             merged.userNote = local.userNote
-            merged.noteUpdatedAt = localNoteTs
+            merged.noteUpdatedAt = local.updatedAt
         }
 
-        let localRefundTs = local.refundUpdatedAt ?? local.updatedAt
-        let remoteRefundTs = remote.refundUpdatedAt ?? remote.updatedAt
-        if isLater(localRefundTs, than: remoteRefundTs) {
-            merged.refundStatus = local.refundStatus
-            merged.refundOffsetCents = local.refundOffsetCents
-            merged.netCents = local.netCents
-            merged.folded = local.folded
-            merged.isOffsetRefundIncome = local.isOffsetRefundIncome
-            merged.refundUpdatedAt = localRefundTs
+        // 3. Refund status & offset
+        let hasLocalRefundTs = local.refundUpdatedAt != nil
+        let hasRemoteRefundTs = remote.refundUpdatedAt != nil
+        if hasLocalRefundTs && hasRemoteRefundTs {
+            if isLater(local.refundUpdatedAt ?? "", than: remote.refundUpdatedAt ?? "") {
+                applyRefund(from: local, to: &merged)
+            }
+        } else if hasLocalRefundTs && !hasRemoteRefundTs {
+            applyRefund(from: local, to: &merged)
+        } else if !hasLocalRefundTs && !hasRemoteRefundTs {
+            let localRefunded = local.refundStatus == "confirmed" || local.refundStatus == "partial" || local.refundOffsetCents > 0
+            let remoteRefunded = remote.refundStatus == "confirmed" || remote.refundStatus == "partial" || remote.refundOffsetCents > 0
+            if (localRefunded && !remoteRefunded) || (localRefunded == remoteRefunded && isLater(local.updatedAt, than: remote.updatedAt)) {
+                applyRefund(from: local, to: &merged)
+            }
         }
 
+        // 4. Soft-delete
         let localDelTs = local.deletedUpdatedAt ?? local.updatedAt
         let remoteDelTs = remote.deletedUpdatedAt ?? remote.updatedAt
-        if isLater(localDelTs, than: remoteDelTs) {
-            merged.deleted = local.deleted
-            merged.deletedUpdatedAt = localDelTs
+        if local.deletedUpdatedAt != nil || (local.deleted && !remote.deleted) {
+            if isLater(localDelTs, than: remoteDelTs) {
+                merged.deleted = local.deleted
+                merged.deletedUpdatedAt = local.deletedUpdatedAt ?? local.updatedAt
+            }
         }
 
         let candidates = [
@@ -445,6 +482,45 @@ final class LedgerStore: ObservableObject {
         }
 
         return merged
+    }
+
+    private static func applyCategory(from src: BillTransaction, to dst: inout BillTransaction) {
+        dst.confirmedCategory = src.confirmedCategory
+        dst.confirmedSubcategory = src.confirmedSubcategory
+        dst.suggestedCategory = src.suggestedCategory
+        dst.suggestedSubcategory = src.suggestedSubcategory
+        dst.effectiveCategory = src.effectiveCategory
+        dst.effectiveSubcategory = src.effectiveSubcategory
+        dst.confirmedIncomeBucket = src.confirmedIncomeBucket
+        dst.suggestedIncomeBucket = src.suggestedIncomeBucket
+        dst.effectiveIncomeBucket = src.effectiveIncomeBucket
+        dst.categoryUpdatedAt = src.categoryUpdatedAt
+    }
+
+    private static func applyRefund(from src: BillTransaction, to dst: inout BillTransaction) {
+        dst.refundStatus = src.refundStatus
+        dst.refundOffsetCents = src.refundOffsetCents
+        dst.netCents = src.netCents
+        dst.folded = src.folded
+        dst.isOffsetRefundIncome = src.isOffsetRefundIncome
+        dst.refundUpdatedAt = src.refundUpdatedAt
+    }
+
+    static func nextLaterISO(_ timestamps: String?...) -> String {
+        let now = Date()
+        var maxDate = now
+        var bumped = false
+        for ts in timestamps {
+            if let ts, let d = parseISO(ts), d >= maxDate {
+                maxDate = d
+                bumped = true
+            }
+        }
+        let target = bumped ? maxDate.addingTimeInterval(0.001) : now
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: target)
     }
 
     static func recomputeEnvelope(_ snap: SyncSnapshot) -> SyncSnapshot {
