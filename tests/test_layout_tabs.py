@@ -100,10 +100,12 @@ def test_two_tab_layout_and_moved_exports():
     assert 'classList.add("dialog-open")' in js
     assert 'classList.remove("dialog-open")' in js
 
-    # Cross-tab behavior and non-persistence on refresh
+    # Day click opens the day-detail modal in place (no tab switch, no filter change)
+    # and non-persistence on refresh
     select_fn = js.split("async function selectDay(", 1)[1].split("\nfunction ", 1)[0]
-    assert 'setHomeTab("ledger")' in select_fn
-    assert "loadFilteredTransactions()" in select_fn
+    assert "openDayDialog(date)" in select_fn
+    assert 'setHomeTab("ledger")' not in select_fn
+    assert "loadFilteredTransactions()" not in select_fn
     assert "localStorage" not in js
     assert "sessionStorage" not in js
 
