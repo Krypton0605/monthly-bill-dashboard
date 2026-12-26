@@ -193,9 +193,6 @@ h2 {
 }
 
 .day:hover { border-color: #e4c7b4; }
-.day.is-selected { border-color: var(--ink); background: var(--ink); }
-.day.is-selected .num, .day.is-selected .spend, .day.is-selected .extra { color: #f6efe4; }
-.day.is-selected .spend::before, .day.is-selected .extra::before { color: #cdbfa8; }
 .day.is-today .num { text-decoration: underline; text-underline-offset: 3px; }
 .day .num { display: block; font-weight: 650; font-size: 13px; }
 .day:not(.has-tx) .num { color: #b3a89c; }
@@ -741,13 +738,10 @@ button.row-edit-toggle.tag.has-note { color: var(--moss); }
 .mini-calendar .day.spend-mid .mini-spend { font-weight: 600; }
 .mini-calendar .day.spend-high { background: #ecc9bc; }
 .mini-calendar .day.spend-high .mini-spend { font-weight: 700; color: #7f1f1f; }
-.mini-calendar .day.is-selected {
-  background: var(--ink);
+.mini-calendar   background: var(--ink);
   border-color: var(--ink);
 }
-.mini-calendar .day.is-selected .num,
-.mini-calendar .day.is-selected .mini-spend { color: #f6efe4; }
-
+.mini-calendar .mini-calendar 
 body.dialog-open { overflow: hidden; }
 
 .day-dialog {

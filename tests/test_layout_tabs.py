@@ -106,6 +106,8 @@ def test_two_tab_layout_and_moved_exports():
     assert "openDayDialog(date)" in select_fn
     assert 'setHomeTab("ledger")' not in select_fn
     assert "loadFilteredTransactions()" not in select_fn
+    assert "selectedDate" not in js
+    assert "is-selected" not in css
     assert "localStorage" not in js
     assert "sessionStorage" not in js
 
