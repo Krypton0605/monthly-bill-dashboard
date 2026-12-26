@@ -38,8 +38,11 @@ def _row(body, tx_id):
 def test_page_ships_row_category_editors(client):
     html = client.get("/").text
     assert "app.js?v=43" in html
+    assert 'id="tx-detail-dialog"' in html
     js = client.get("/static/app.js").text
-    assert "editable: true" in js
+    assert "detailModal: true" in js
+    assert "function dateGroupCards(" in js
+    assert "function openTxDetailDialog(" in js
     assert "function rowIncomeEditor" in js and "function rowExpenseEditor" in js
     assert 'saveRowCategory("/api/review/income"' in js
     assert 'saveRowCategory("/api/review/category"' in js

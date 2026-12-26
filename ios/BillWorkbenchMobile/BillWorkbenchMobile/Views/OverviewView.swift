@@ -66,7 +66,7 @@ struct OverviewView: View {
     // MARK: - Hero Card
 
     private var heroSummaryCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text("本月净支出")
                     .font(.system(size: 13, weight: .medium))
@@ -86,42 +86,8 @@ struct OverviewView: View {
                     .monospacedDigit()
                     .foregroundStyle(LedgerTheme.seal)
             }
-
-            Divider().overlay(LedgerTheme.divider)
-
-            HStack(spacing: 12) {
-                metricBox(
-                    title: "已确认外快",
-                    amount: summary.sideIncomeCents,
-                    color: LedgerTheme.moss
-                )
-                metricBox(
-                    title: "余额宝收入",
-                    amount: summary.yuebaoIncomeCents,
-                    color: LedgerTheme.brass
-                )
-            }
         }
         .ledgerCard()
-    }
-
-    private func metricBox(title: String, amount: Int, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: 11.5))
-                .foregroundStyle(LedgerTheme.muted)
-            Text("¥\(LedgerFormat.yuan(amount))")
-                .font(.system(size: 16, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(amount > 0 ? color : LedgerTheme.muted)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(LedgerTheme.cardSubtle)
-        )
     }
 
     // MARK: - Category Breakdown Card
@@ -162,6 +128,9 @@ struct OverviewView: View {
                             .font(.system(size: 16, weight: .bold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(LedgerTheme.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .frame(maxWidth: 100)
                     }
                 }
                 .padding(.vertical, 4)
@@ -194,21 +163,27 @@ struct OverviewView: View {
                 Text(item.name)
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(item.cents > 0 ? LedgerTheme.ink : LedgerTheme.muted)
+                    .lineLimit(1)
                 if item.count > 0 {
                     Text("\(item.count)笔")
                         .font(.system(size: 11.5))
                         .foregroundStyle(LedgerTheme.muted)
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Text(String(format: "%.1f%%", item.ratio * 100))
                     .font(.system(size: 12))
                     .monospacedDigit()
                     .foregroundStyle(LedgerTheme.muted)
+                    .lineLimit(1)
                 Text("¥\(LedgerFormat.yuan(item.cents))")
                     .font(.system(size: 14.5, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(item.cents > 0 ? LedgerTheme.ink : LedgerTheme.muted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .frame(minWidth: 74, alignment: .trailing)
+                    .layoutPriority(1)
                 if item.cents > 0 {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))

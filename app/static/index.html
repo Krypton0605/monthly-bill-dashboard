@@ -37,6 +37,17 @@
       </nav>
 
       <section id="overview-panel" role="tabpanel" aria-labelledby="tab-overview">
+        <section class="panel hero-summary" aria-label="本月净支出">
+          <div class="hero-main">
+            <div class="hero-label-row">
+              <span class="hero-label">本月净支出</span>
+              <span id="hero-tx-count" class="hero-count"></span>
+            </div>
+            <div class="hero-amount">
+              <span class="hero-yen">¥</span><strong id="hero-spending">0.00</strong>
+            </div>
+          </div>
+        </section>
         <div class="overview-grid">
           <section class="panel">
             <div class="panel-head">
@@ -221,6 +232,18 @@
       </div>
       <p id="day-dialog-notice" class="banner ok" hidden></p>
       <div id="day-dialog-body" class="day-dialog-body"></div>
+    </dialog>
+
+    <dialog id="tx-detail-dialog" class="day-dialog tx-detail-dialog" aria-labelledby="tx-detail-title">
+      <div class="day-dialog-head">
+        <div>
+          <h2 id="tx-detail-title">账单详情</h2>
+          <p id="tx-detail-meta" class="meta"></p>
+        </div>
+        <button type="button" id="tx-detail-close" class="quiet" aria-label="关闭详情">完成</button>
+      </div>
+      <p id="tx-detail-notice" class="banner ok" hidden></p>
+      <div id="tx-detail-body" class="day-dialog-body"></div>
     </dialog>
 
     <dialog id="export-dialog" class="month-dialog" aria-labelledby="export-dialog-title">
