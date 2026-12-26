@@ -48,7 +48,7 @@ DATA_MIGRATION_VERSION = 2
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -86,6 +86,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE transactions ADD COLUMN refund_offset_cents INTEGER NOT NULL DEFAULT 0")
     if "user_note" not in columns:
         conn.execute("ALTER TABLE transactions ADD COLUMN user_note TEXT NOT NULL DEFAULT ''")
+    if "deleted" not in columns:
+        conn.execute("ALTER TABLE transactions ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+    for col in ("category_updated_at", "note_updated_at", "refund_updated_at", "deleted_updated_at"):
+        if col not in columns:
+            conn.execute(f"ALTER TABLE transactions ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
 
 def _migrate_existing_constraints(path: Path) -> None:

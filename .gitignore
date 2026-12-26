@@ -20,3 +20,7 @@ src-tauri/gen/
 # 由 scripts/prepare_icons.py 从 *.b64 解码生成
 src-tauri/icons/icon.icns
 src-tauri/icons/icon.png
+xcuserdata/
+*.xcuserstate
+# 由 scripts/prepare_icons.py 从 AppIcon.png.b64 解码生成
+ios/BillWorkbenchMobile/BillWorkbenchMobile/Assets.xcassets/AppIcon.appiconset/AppIcon.png

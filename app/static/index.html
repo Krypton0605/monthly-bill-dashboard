@@ -245,6 +245,19 @@
           <label class="export-choice"><input type="radio" name="export-format" value="excel"><span class="export-choice-text">Excel</span></label>
         </div>
         <p id="export-error" class="banner err" hidden></p>
+        <div class="export-sync-section">
+          <p class="export-group-title">同步到 iPhone（iCloud Drive · 自动）</p>
+          <p class="fine">导入、改分类、审核确认、修改备注后会自动同步到 iCloud Drive「月末账单工作台」文件夹；若写入失败不会阻塞正常操作，可点下方按钮手动重试。</p>
+          <div class="export-sync-actions">
+            <button type="button" class="quiet" id="sync-icloud-btn">同步到 iCloud</button>
+            <a class="quiet export-sync-download" href="/api/export/sync-json" download="bill-workbench-sync.json">下载同步 JSON</a>
+          </div>
+          <p id="sync-icloud-status" class="meta" hidden></p>
+          <div id="deleted-restore-section" class="deleted-restore-section" hidden>
+            <p id="deleted-restore-title" class="meta"></p>
+            <ul id="deleted-restore-list" class="deleted-restore-list"></ul>
+          </div>
+        </div>
       </div>
       <div class="month-dialog-actions">
         <button type="button" class="month-dialog-close" id="export-cancel">取消</button>

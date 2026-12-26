@@ -18,8 +18,20 @@ from fastapi.staticfiles import StaticFiles
 from starlette.types import Scope
 
 from app.constants import INCOME_BUCKETS, MAJORS, UNCATEGORIZED
-from app.db import DEFAULT_DB, init_db, session
+from app.db import DEFAULT_DB, init_db, session, utc_now
 from app.exporting import export_excel, export_markdown, export_range_excel, export_range_markdown
+from app.icloud_sync import (
+    SYNC_FILENAME,
+    SyncError,
+    _atomic_write_snapshot,
+    build_sync_snapshot,
+    default_icloud_sync_path,
+    get_sync_status,
+    merge_sync_snapshot,
+    next_later_iso,
+    remote_deleted_timestamp,
+    write_sync_snapshot,
+)
 from app.importing import import_bytes
 from app.mailbox import get_settings, list_pending, mark_imported, pending_file, save_settings, scan_mailbox
 from app.parsing import ParseError
@@ -78,6 +90,7 @@ def _origin_is_local(origin: str) -> bool:
 def create_app(
     db_path: Path | None = None,
     on_shutdown: Callable[[], None] | None = None,
+    icloud_sync_path: Path | None = None,
 ) -> FastAPI:
     path = Path(db_path) if db_path is not None else Path(os.environ.get("WORKBENCH_DB", DEFAULT_DB))
     init_db(path)
@@ -85,6 +98,104 @@ def create_app(
     app.state.db_path = path
     app.state.on_shutdown = on_shutdown
     app.state.shutdown_triggered = False
+    app.state.icloud_sync_path = Path(icloud_sync_path) if icloud_sync_path is not None else None
+    app.state.last_seen_sync_stat = None
+    app.state.last_sync_state = {
+        "auto_sync_enabled": True,
+        "last_attempt_at": None,
+        "last_mode": None,
+        "last_ok": None,
+        "last_error": None,
+        "last_merged_count": 0,
+    }
+
+    def _current_sync_file_stat() -> tuple[int, int] | None:
+        dest = app.state.icloud_sync_path if app.state.icloud_sync_path is not None else default_icloud_sync_path()
+        try:
+            st = dest.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _pull_icloud_if_changed(force: bool = False) -> None:
+        stat_sig = _current_sync_file_stat()
+        if stat_sig is None:
+            return
+        if not force and stat_sig == app.state.last_seen_sync_stat:
+            return
+        try:
+            with session(path) as conn:
+                info = merge_sync_snapshot(conn, app.state.icloud_sync_path)
+                if info.get("merged", 0) > 0:
+                    # Immediately rewrite the unified DB state to iCloud so iPhone sees the merged result right away
+                    dest = (
+                        app.state.icloud_sync_path
+                        if app.state.icloud_sync_path is not None
+                        else default_icloud_sync_path()
+                    )
+                    _atomic_write_snapshot(conn, dest)
+            app.state.last_seen_sync_stat = _current_sync_file_stat()
+            if info.get("merged", 0) > 0:
+                app.state.last_sync_state = {
+                    **app.state.last_sync_state,
+                    "last_attempt_at": utc_now(),
+                    "last_mode": "pull",
+                    "last_ok": True,
+                    "last_error": None,
+                    "last_merged_count": int(info["merged"]),
+                }
+        except SyncError as exc:
+            app.state.last_sync_state = {
+                **app.state.last_sync_state,
+                "last_attempt_at": utc_now(),
+                "last_mode": "pull",
+                "last_ok": False,
+                "last_error": exc.message,
+            }
+        except Exception as exc:
+            app.state.last_sync_state = {
+                **app.state.last_sync_state,
+                "last_attempt_at": utc_now(),
+                "last_mode": "pull",
+                "last_ok": False,
+                "last_error": f"合并 iCloud 同步文件失败：{exc}",
+            }
+
+    def _auto_sync_icloud() -> None:
+        attempted_at = utc_now()
+        try:
+            with session(path) as conn:
+                result = write_sync_snapshot(conn, app.state.icloud_sync_path)
+            app.state.last_seen_sync_stat = _current_sync_file_stat()
+            app.state.last_sync_state = {
+                "auto_sync_enabled": True,
+                "last_attempt_at": attempted_at,
+                "last_mode": "auto",
+                "last_ok": True,
+                "last_error": None,
+                "last_merged_count": int(result.get("merged_from_icloud", 0)),
+            }
+        except SyncError as exc:
+            app.state.last_sync_state = {
+                "auto_sync_enabled": True,
+                "last_attempt_at": attempted_at,
+                "last_mode": "auto",
+                "last_ok": False,
+                "last_error": exc.message,
+                "last_merged_count": 0,
+            }
+        except Exception as exc:
+            app.state.last_sync_state = {
+                "auto_sync_enabled": True,
+                "last_attempt_at": attempted_at,
+                "last_mode": "auto",
+                "last_ok": False,
+                "last_error": f"自动同步到 iCloud 失败：{exc}",
+                "last_merged_count": 0,
+            }
+
+    # Pull any newer iPhone edits on startup
+    _pull_icloud_if_changed(force=True)
 
     @app.middleware("http")
     async def reject_cross_origin_writes(request: Request, call_next):
@@ -113,6 +224,7 @@ def create_app(
     @app.get("/api/summary")
     def summary(month: str):
         _require_month(month)
+        _pull_icloud_if_changed()
         with session(path) as conn:
             return build_summary(conn, month)
 
@@ -123,6 +235,7 @@ def create_app(
         subcategory = (subcategory or "").strip()
         if not category or not subcategory:
             raise HTTPException(status_code=400, detail="需要大类和小类。")
+        _pull_icloud_if_changed()
         with session(path) as conn:
             return build_category_orders(conn, month, category, subcategory)
 
@@ -160,6 +273,7 @@ def create_app(
             expense_subcategory = ""
         if start > end:
             raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期。")
+        _pull_icloud_if_changed()
         with session(path) as conn:
             return build_transactions_filter(
                 conn, start, end, direction, income_bucket, expense_category, expense_subcategory
@@ -168,6 +282,7 @@ def create_app(
     @app.get("/api/days/{day}")
     def day(day: str):
         _require_date(day)
+        _pull_icloud_if_changed()
         with session(path) as conn:
             return build_day(conn, day)
 
@@ -176,6 +291,7 @@ def create_app(
         _require_month(month)
         if queue not in MONTH_QUEUES:
             raise HTTPException(status_code=400, detail="队列只能是退款、分类或收入。")
+        _pull_icloud_if_changed()
         with session(path) as conn:
             return build_review(conn, month, queue)
 
@@ -197,6 +313,7 @@ def create_app(
                         dismiss_inline(conn, tx_id)
             except ReviewError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
+            _auto_sync_icloud()
             return {"ok": True}
         try:
             link_id = int(payload.get("link_id"))
@@ -214,6 +331,7 @@ def create_app(
                     raise ReviewError("不认识这个操作。")
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
+        _auto_sync_icloud()
         return {"ok": True}
 
     @app.post("/api/review/category")
@@ -233,6 +351,7 @@ def create_app(
                 )
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
+        _auto_sync_icloud()
         return {
             "ok": True,
             "updated_count": result["updated_count"],
@@ -257,6 +376,7 @@ def create_app(
                 )
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
+        _auto_sync_icloud()
         return {"ok": True}
 
     @app.post("/api/transactions/note")
@@ -270,6 +390,7 @@ def create_app(
                 saved = update_user_note(conn, tx_id, payload.get("user_note") or "")
         except ReviewError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
+        _auto_sync_icloud()
         return {"ok": True, "user_note": saved}
 
     @app.get("/api/mailbox")
@@ -309,11 +430,18 @@ def create_app(
         try:
             with session(path) as conn:
                 filename, data = pending_file(conn, path, mail_id)
-            outcome = import_bytes(path, filename, data, payload.get("password") or None)
+            outcome = import_bytes(
+                path,
+                filename,
+                data,
+                payload.get("password") or None,
+                sync_path=app.state.icloud_sync_path,
+            )
             with session(path) as conn:
                 mark_imported(conn, mail_id)
         except (ReviewError, ParseError) as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
+        _auto_sync_icloud()
         return outcome
 
     @app.get("/api/export/markdown")
@@ -382,15 +510,126 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{start}_to_{end}-bill.xlsx"'},
         )
 
+    @app.get("/api/transactions/deleted")
+    def deleted_transactions():
+        _pull_icloud_if_changed()
+        with session(path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, platform, transacted_at, merchant, description, amount_cents, direction, user_note, updated_at
+                FROM transactions
+                WHERE deleted = 1
+                ORDER BY transacted_at DESC, id DESC
+                """
+            ).fetchall()
+        return {
+            "count": len(rows),
+            "items": [
+                {
+                    "id": int(row["id"]),
+                    "platform": row["platform"],
+                    "transacted_at": row["transacted_at"],
+                    "merchant": row["merchant"] or "",
+                    "description": row["description"] or "",
+                    "amount_cents": int(row["amount_cents"]),
+                    "direction": row["direction"],
+                    "user_note": row["user_note"] or "",
+                    "updated_at": row["updated_at"],
+                }
+                for row in rows
+            ],
+        }
+
+    @app.post("/api/transactions/restore")
+    def restore_transaction(payload: dict = Body(...)):
+        try:
+            tx_id = int(payload.get("tx_id"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="缺少要恢复的流水。") from exc
+        with session(path) as conn:
+            row = conn.execute(
+                "SELECT id, dedup_fingerprint, deleted, deleted_updated_at, updated_at FROM transactions WHERE id = ?",
+                (tx_id,),
+            ).fetchone()
+            if row is None or int(row["deleted"] or 0) != 1:
+                raise HTTPException(status_code=404, detail="没有找到可恢复的已删除流水。")
+            remote_del_ts = remote_deleted_timestamp(row["dedup_fingerprint"], app.state.icloud_sync_path)
+            restore_ts = next_later_iso(row["deleted_updated_at"], row["updated_at"], remote_del_ts)
+            conn.execute(
+                """
+                UPDATE transactions
+                SET deleted = 0, deleted_updated_at = ?, updated_at = ?
+                WHERE id = ? AND deleted = 1
+                """,
+                (restore_ts, restore_ts, tx_id),
+            )
+        _auto_sync_icloud()
+        return {"ok": True}
+
+    @app.get("/api/export/sync-json")
+    def export_sync_json():
+        import json as _json
+
+        _pull_icloud_if_changed()
+        with session(path) as conn:
+            snapshot = build_sync_snapshot(conn)
+        payload = _json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
+        return Response(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{SYNC_FILENAME}"'},
+        )
+
+    @app.get("/api/sync/icloud/status")
+    def sync_icloud_status():
+        _pull_icloud_if_changed()
+        status = get_sync_status(app.state.icloud_sync_path)
+        status.update(app.state.last_sync_state)
+        return status
+
+    @app.post("/api/sync/icloud")
+    def sync_icloud():
+        attempted_at = utc_now()
+        try:
+            with session(path) as conn:
+                result = write_sync_snapshot(conn, app.state.icloud_sync_path)
+            app.state.last_seen_sync_stat = _current_sync_file_stat()
+            app.state.last_sync_state = {
+                "auto_sync_enabled": True,
+                "last_attempt_at": attempted_at,
+                "last_mode": "manual",
+                "last_ok": True,
+                "last_error": None,
+                "last_merged_count": int(result.get("merged_from_icloud", 0)),
+            }
+            return result
+        except SyncError as exc:
+            app.state.last_sync_state = {
+                "auto_sync_enabled": True,
+                "last_attempt_at": attempted_at,
+                "last_mode": "manual",
+                "last_ok": False,
+                "last_error": exc.message,
+                "last_merged_count": 0,
+            }
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+
     @app.post("/api/import")
     async def import_file(file: UploadFile = File(...), password: str = Form("")):
         payload = await file.read()
         if len(payload) > 32 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="文件超过 32MB。请按月导出后再导入。")
         try:
-            outcome = import_bytes(path, file.filename or "upload", payload, password or None)
+            outcome = import_bytes(
+                path,
+                file.filename or "upload",
+                payload,
+                password or None,
+                sync_path=app.state.icloud_sync_path,
+            )
         except ParseError as exc:
             raise HTTPException(status_code=400, detail=exc.message) from exc
+        _auto_sync_icloud()
         return outcome.as_dict()
 
     @app.get("/")

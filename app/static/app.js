@@ -2062,10 +2062,133 @@ function wireExportDialog() {
     if (startInput && !startInput.value) startInput.value = bounds.start;
     if (endInput && !endInput.value) endInput.value = bounds.end;
     syncCustomVisibility();
+    refreshIcloudSyncStatus();
     if (typeof dialog.showModal === "function") dialog.showModal();
     else dialog.setAttribute("open", "");
     document.body.classList.add("dialog-open");
   };
+  const syncStatusNode = $("sync-icloud-status");
+  const syncBtn = $("sync-icloud-btn");
+  const deletedSection = $("deleted-restore-section");
+  const deletedTitle = $("deleted-restore-title");
+  const deletedList = $("deleted-restore-list");
+  const refreshDeletedRestoreList = async () => {
+    if (!deletedSection || !deletedList || !deletedTitle) return;
+    try {
+      const resp = await fetch("/api/transactions/deleted");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data.count) {
+        deletedSection.hidden = true;
+        deletedList.innerHTML = "";
+        return;
+      }
+      deletedSection.hidden = false;
+      deletedTitle.textContent = `已软删除记录（${data.count} 条，可点右侧恢复）：`;
+      deletedList.innerHTML = data.items
+        .map(
+          (item) => `
+          <li class="deleted-restore-item">
+            <span>${esc(item.transacted_at.slice(0, 10))} · ${esc(item.merchant || item.description || "（无对方）")} · ¥${yuan(item.amount_cents)}</span>
+            <button type="button" class="quiet" data-restore-id="${item.id}">恢复</button>
+          </li>`
+        )
+        .join("");
+      deletedList.querySelectorAll("button[data-restore-id]").forEach((btnNode) => {
+        btnNode.addEventListener("click", async () => {
+          btnNode.disabled = true;
+          const txId = Number(btnNode.dataset.restoreId);
+          const r = await fetch("/api/transactions/restore", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tx_id: txId }),
+          });
+          if (r.ok) {
+            await refreshDeletedRestoreList();
+            await refreshIcloudSyncStatus();
+            await renderHome();
+          } else {
+            btnNode.disabled = false;
+          }
+        });
+      });
+    } catch (_err) {
+      // ignore
+    }
+  };
+  const refreshIcloudSyncStatus = async () => {
+    refreshDeletedRestoreList();
+    if (!syncStatusNode) return;
+    try {
+      const resp = await fetch("/api/sync/icloud/status");
+      if (!resp.ok) return;
+      const info = await resp.json();
+      syncStatusNode.hidden = false;
+      syncStatusNode.classList.remove("sync-status-err");
+      if (info.last_ok === false && info.last_error) {
+        syncStatusNode.classList.add("sync-status-err");
+        const modeText = info.last_mode === "manual" ? "手动同步" : "自动同步";
+        const prevText =
+          info.exists && info.exported_at
+            ? `（上次成功：${new Date(info.exported_at).toLocaleString("zh-CN", { hour12: false })}）`
+            : "";
+        syncStatusNode.textContent = `${modeText}失败：${info.last_error}${prevText}`;
+      } else if (info.exists && info.exported_at) {
+        const localTime = new Date(info.exported_at).toLocaleString("zh-CN", { hour12: false });
+        const modeTag =
+          info.last_mode === "auto"
+            ? "自动"
+            : info.last_mode === "manual"
+              ? "手动"
+              : info.last_mode === "pull"
+                ? "拉取合并"
+                : "";
+        const prefix = modeTag ? `上次${modeTag}同步` : "上次同步";
+        const mergedNote = info.last_merged_count > 0 ? `，已合并 ${info.last_merged_count} 条` : "";
+        syncStatusNode.textContent = `${prefix}：${localTime}（共 ${info.transaction_count ?? 0} 条${mergedNote} → iCloud Drive / ${info.folder}）`;
+      } else if (info.icloud_available) {
+        syncStatusNode.textContent = `自动同步已开启，尚未写入文件（目标：iCloud Drive / ${info.folder} / ${info.filename}）`;
+      } else {
+        syncStatusNode.textContent = "本机未检测到 iCloud Drive 目录，可点击「下载同步 JSON」手动拷贝。";
+      }
+    } catch (_err) {
+      // ignore status lookup failure
+    }
+  };
+  if (syncBtn) {
+    syncBtn.addEventListener("click", async () => {
+      syncBtn.disabled = true;
+      if (errorNode) {
+        errorNode.hidden = true;
+        errorNode.textContent = "";
+      }
+      try {
+        const resp = await fetch("/api/sync/icloud", { method: "POST" });
+        if (!resp.ok) {
+          if (errorNode) {
+            errorNode.hidden = false;
+            errorNode.textContent = await readError(resp);
+          }
+          await refreshIcloudSyncStatus();
+          return;
+        }
+        const result = await resp.json();
+        if (syncStatusNode) {
+          syncStatusNode.hidden = false;
+          syncStatusNode.classList.remove("sync-status-err");
+          const localTime = new Date(result.exported_at).toLocaleString("zh-CN", { hour12: false });
+          syncStatusNode.textContent = `上次手动同步：${localTime}（共 ${result.transaction_count} 条 → iCloud Drive / ${result.folder}）`;
+        }
+      } catch (_err) {
+        if (errorNode) {
+          errorNode.hidden = false;
+          errorNode.textContent = "同步到 iCloud 失败，请重试。";
+        }
+      } finally {
+        syncBtn.disabled = false;
+      }
+    });
+  }
   btn.addEventListener("click", openDialog);
   $("export-cancel").addEventListener("click", () => dialog.close());
   dialog.addEventListener("click", (event) => {

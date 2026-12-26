@@ -37,17 +37,18 @@ def confirm_category(
             UPDATE transactions
             SET confirmed_category = ?, confirmed_subcategory = ?,
                 suggested_category = ?, suggested_subcategory = ?,
-                suggestion_confidence = 0.95, updated_at = ?
+                suggestion_confidence = 0.95,
+                category_updated_at = ?, updated_at = ?
             WHERE id = ?
             """,
-            (category, subcategory, category, subcategory, now, tx_id),
+            (category, subcategory, category, subcategory, now, now, tx_id),
         )
         return {"updated_count": 1, "remembered_merchant": ""}
     _write_category(conn, normalized, category, subcategory, now)
     candidates = conn.execute(
         """
         SELECT id, merchant FROM transactions
-        WHERE direction = 'out' AND (id = ? OR confirmed_category IS NULL)
+        WHERE deleted = 0 AND direction = 'out' AND (id = ? OR confirmed_category IS NULL)
         """,
         (tx_id,),
     ).fetchall()
@@ -62,10 +63,11 @@ def confirm_category(
         UPDATE transactions
         SET confirmed_category = ?, confirmed_subcategory = ?,
             suggested_category = ?, suggested_subcategory = ?,
-            suggestion_confidence = 0.95, updated_at = ?
+            suggestion_confidence = 0.95,
+            category_updated_at = ?, updated_at = ?
         WHERE id IN ({placeholders})
         """,
-        (category, subcategory, category, subcategory, now, *target_ids),
+        (category, subcategory, category, subcategory, now, now, *target_ids),
     )
     return {"updated_count": len(target_ids), "remembered_merchant": normalized}
 
@@ -96,19 +98,21 @@ def confirm_income(
         conn.execute(
             """
             UPDATE transactions
-            SET confirmed_income_bucket = ?, suggested_income_bucket = ?, user_note = ?, updated_at = ?
+            SET confirmed_income_bucket = ?, suggested_income_bucket = ?, user_note = ?,
+                category_updated_at = ?, note_updated_at = ?, updated_at = ?
             WHERE id = ?
             """,
-            (bucket, bucket, cleaned_note, now, tx_id),
+            (bucket, bucket, cleaned_note, now, now, now, tx_id),
         )
     else:
         conn.execute(
             """
             UPDATE transactions
-            SET confirmed_income_bucket = ?, suggested_income_bucket = ?, updated_at = ?
+            SET confirmed_income_bucket = ?, suggested_income_bucket = ?,
+                category_updated_at = ?, updated_at = ?
             WHERE id = ?
             """,
-            (bucket, bucket, now, tx_id),
+            (bucket, bucket, now, now, tx_id),
         )
     merchant = normalize_merchant(row["merchant"])
     if whitelist and merchant:
@@ -116,7 +120,7 @@ def confirm_income(
         candidates = conn.execute(
             """
             SELECT id, merchant FROM transactions
-            WHERE direction = 'in' AND confirmed_income_bucket IS NULL AND refund_candidate = 0
+            WHERE deleted = 0 AND direction = 'in' AND confirmed_income_bucket IS NULL AND refund_candidate = 0
             """
         ).fetchall()
         target_ids = [int(item["id"]) for item in candidates if normalize_merchant(item["merchant"]) == merchant]
@@ -125,10 +129,11 @@ def confirm_income(
             conn.execute(
                 f"""
                 UPDATE transactions
-                SET confirmed_income_bucket = ?, suggested_income_bucket = ?, updated_at = ?
+                SET confirmed_income_bucket = ?, suggested_income_bucket = ?,
+                    category_updated_at = ?, updated_at = ?
                 WHERE id IN ({placeholders})
                 """,
-                (bucket, bucket, now, *target_ids),
+                (bucket, bucket, now, now, *target_ids),
             )
 
 
@@ -236,8 +241,9 @@ def update_user_note(conn: sqlite3.Connection, tx_id: int, user_note: str) -> st
     cleaned = str(user_note or "").strip()
     if len(cleaned) > MAX_USER_NOTE_LENGTH:
         raise ReviewError(f"备注最多 {MAX_USER_NOTE_LENGTH} 个字。")
+    now = utc_now()
     conn.execute(
-        "UPDATE transactions SET user_note = ?, updated_at = ? WHERE id = ?",
-        (cleaned, utc_now(), tx_id),
+        "UPDATE transactions SET user_note = ?, note_updated_at = ?, updated_at = ? WHERE id = ?",
+        (cleaned, now, now, tx_id),
     )
     return cleaned

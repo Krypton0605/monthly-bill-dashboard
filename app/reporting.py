@@ -75,7 +75,7 @@ def build_summary(conn: sqlite3.Connection, month: str) -> dict:
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),
@@ -173,6 +173,7 @@ def build_summary(conn: sqlite3.Connection, month: str) -> dict:
             """
             SELECT DISTINCT substr(transacted_at, 1, 7) AS month
             FROM transactions
+            WHERE deleted = 0
             ORDER BY month
             """
         ).fetchall()
@@ -184,6 +185,7 @@ def build_summary(conn: sqlite3.Connection, month: str) -> dict:
         JOIN transactions AS left_tx ON left_tx.id = dup.tx_id_a
         JOIN transactions AS right_tx ON right_tx.id = dup.tx_id_b
         WHERE dup.status = 'open'
+          AND left_tx.deleted = 0 AND right_tx.deleted = 0
           AND (
             (left_tx.transacted_at >= ? AND left_tx.transacted_at < ?)
             OR (right_tx.transacted_at >= ? AND right_tx.transacted_at < ?)
@@ -245,7 +247,7 @@ def build_category_orders(conn: sqlite3.Connection, month: str, category: str, s
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),
@@ -281,7 +283,7 @@ def build_day(conn: sqlite3.Connection, day: str) -> dict:
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),
@@ -384,7 +386,7 @@ def build_transactions_filter(
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE transacted_at >= ? AND transacted_at < ?
+            WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
               AND direction = ?
             ORDER BY transacted_at DESC, id DESC
             """,
@@ -394,7 +396,7 @@ def build_transactions_filter(
         rows = conn.execute(
             """
             SELECT * FROM transactions
-            WHERE transacted_at >= ? AND transacted_at < ?
+            WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
               AND direction != 'neutral'
             ORDER BY transacted_at DESC, id DESC
             """,
@@ -534,7 +536,7 @@ def build_review(conn: sqlite3.Connection, month: str, queue: str) -> dict:
     rows = conn.execute(
         """
         SELECT * FROM transactions
-        WHERE transacted_at >= ? AND transacted_at < ?
+        WHERE deleted = 0 AND transacted_at >= ? AND transacted_at < ?
         ORDER BY transacted_at, id
         """,
         (start, end),
@@ -573,11 +575,11 @@ def _subcategory_options(conn: sqlite3.Connection) -> list[dict]:
         """
         SELECT confirmed_category AS category, confirmed_subcategory AS subcategory
         FROM transactions
-        WHERE confirmed_category IS NOT NULL AND confirmed_subcategory IS NOT NULL
+        WHERE deleted = 0 AND confirmed_category IS NOT NULL AND confirmed_subcategory IS NOT NULL
         UNION
         SELECT suggested_category, suggested_subcategory
         FROM transactions
-        WHERE suggested_category IS NOT NULL AND suggested_subcategory IS NOT NULL
+        WHERE deleted = 0 AND suggested_category IS NOT NULL AND suggested_subcategory IS NOT NULL
         UNION
         SELECT category, subcategory
         FROM merchant_rules
@@ -663,9 +665,13 @@ def _flagged_ids(conn: sqlite3.Connection, ids: list[int]) -> set[int]:
         return set()
     placeholders = ",".join("?" for _ in ids)
     query = f"""
-        SELECT tx_id_a, tx_id_b FROM suspected_duplicates
-        WHERE status = 'open'
-          AND (tx_id_a IN ({placeholders}) OR tx_id_b IN ({placeholders}))
+        SELECT dup.tx_id_a, dup.tx_id_b
+        FROM suspected_duplicates AS dup
+        JOIN transactions AS left_tx ON left_tx.id = dup.tx_id_a
+        JOIN transactions AS right_tx ON right_tx.id = dup.tx_id_b
+        WHERE dup.status = 'open'
+          AND left_tx.deleted = 0 AND right_tx.deleted = 0
+          AND (dup.tx_id_a IN ({placeholders}) OR dup.tx_id_b IN ({placeholders}))
     """
     found: set[int] = set()
     for row in conn.execute(query, (*ids, *ids)).fetchall():

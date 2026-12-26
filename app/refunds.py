@@ -98,7 +98,7 @@ class Once:
         rows = self.conn.execute(
             """
             SELECT * FROM transactions
-            WHERE direction = 'out' AND platform = ? AND ifnull(refund_offset_cents, 0) > 0
+            WHERE deleted = 0 AND direction = 'out' AND platform = ? AND ifnull(refund_offset_cents, 0) > 0
             """,
             (refund["platform"],),
         ).fetchall()
@@ -116,7 +116,7 @@ class Once:
         rows = self.conn.execute(
             f"""
             SELECT * FROM transactions
-            WHERE direction = 'out' AND platform = ?
+            WHERE deleted = 0 AND direction = 'out' AND platform = ?
               AND ifnull(refund_offset_cents, 0) = 0
               AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
               AND id NOT IN (SELECT original_tx_id FROM refund_links WHERE status IN {ACTIVE})
@@ -165,7 +165,7 @@ class Once:
 def match_pending(conn: sqlite3.Connection) -> int:
     created, once = 0, Once(conn)
     for refund in conn.execute(
-        "SELECT * FROM transactions WHERE direction = 'in' AND refund_candidate = 1 ORDER BY transacted_at, id"
+        "SELECT * FROM transactions WHERE deleted = 0 AND direction = 'in' AND refund_candidate = 1 ORDER BY transacted_at, id"
     ):
         if has_active_link(conn, int(refund["id"])):
             continue
@@ -197,6 +197,7 @@ def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
         JOIN transactions AS o ON o.id = link.original_tx_id
         JOIN transactions AS r ON r.id = link.refund_tx_id
         WHERE link.status = 'suspected'
+          AND o.deleted = 0 AND r.deleted = 0
           AND ((o.transacted_at >= ? AND o.transacted_at < ?)
             OR (r.transacted_at >= ? AND r.transacted_at < ?))
         ORDER BY r.transacted_at, link.id
@@ -218,7 +219,7 @@ def list_cases(conn: sqlite3.Connection, month: str) -> list[dict]:
     for row in conn.execute(
         f"""
         SELECT * FROM transactions
-        WHERE direction = 'in' AND refund_candidate = 1
+        WHERE deleted = 0 AND direction = 'in' AND refund_candidate = 1
           AND transacted_at >= ? AND transacted_at < ?
           AND id NOT IN (SELECT refund_tx_id FROM refund_links WHERE status IN {ACTIVE})
         ORDER BY transacted_at, id
@@ -426,7 +427,7 @@ def inline_cases(conn, once: Once, start: str, end: str) -> list[dict]:
     for row in conn.execute(
         f"""
         SELECT * FROM transactions
-        WHERE direction = 'out'
+        WHERE deleted = 0 AND direction = 'out'
           AND (ifnull(refunded_amount_cents, 0) > 0 OR status LIKE '%退款%')
           AND ifnull(refund_offset_cents, 0) = 0
           AND refund_match_status NOT IN ('confirmed', 'partial', 'rejected')
@@ -492,7 +493,7 @@ def guess_originals(conn, refund: sqlite3.Row) -> dict:
     for row in conn.execute(
         """
         SELECT * FROM transactions
-        WHERE direction = 'out' AND platform = ? AND transacted_at >= ? AND transacted_at <= ?
+        WHERE deleted = 0 AND direction = 'out' AND platform = ? AND transacted_at >= ? AND transacted_at <= ?
         """,
         (refund["platform"], low, refund["transacted_at"]),
     ):
@@ -544,7 +545,7 @@ def rival_originals(conn, original, refund, stated: int) -> list[sqlite3.Row]:
         for row in conn.execute(
             """
             SELECT * FROM transactions
-            WHERE direction = 'out' AND platform = ? AND id != ? AND transacted_at <= ?
+            WHERE deleted = 0 AND direction = 'out' AND platform = ? AND id != ? AND transacted_at <= ?
             """,
             (original["platform"], int(original["id"]), refund["transacted_at"]),
         )
@@ -637,7 +638,7 @@ def outs(conn, refund, rejected: set[int], extra_sql: str, extra_args: tuple):
     rows = conn.execute(
         f"""
         SELECT * FROM transactions
-        WHERE id != ? AND platform = ? AND direction = 'out'
+        WHERE deleted = 0 AND id != ? AND platform = ? AND direction = 'out'
           AND refund_match_status != 'confirmed' AND {extra_sql}
         """,
         (refund["id"], refund["platform"], *extra_args),
@@ -673,10 +674,11 @@ def mark_pair(conn, original_id: int, refund_id: int, method: str, now: str) -> 
             """
             UPDATE transactions
             SET refund_candidate = 1, refund_match_status = 'suspected',
-                refund_match_tx_id = ?, refund_match_method = ?, updated_at = ?
+                refund_match_tx_id = ?, refund_match_method = ?,
+                refund_updated_at = ?, updated_at = ?
             WHERE id = ? AND refund_match_status NOT IN ('confirmed', 'partial')
             """,
-            (other, method, now, tx_id),
+            (other, method, now, now, tx_id),
         )
 
 
@@ -685,10 +687,11 @@ def set_expense_offset(conn, expense, total: int, status: str, method: str, now:
         """
         UPDATE transactions
         SET refund_offset_cents = ?, refund_match_status = ?, refund_candidate = 1,
-            refund_match_method = ?, refund_match_tx_id = COALESCE(?, refund_match_tx_id), updated_at = ?
+            refund_match_method = ?, refund_match_tx_id = COALESCE(?, refund_match_tx_id),
+            refund_updated_at = ?, updated_at = ?
         WHERE id = ?
         """,
-        (total, status, method, match_id, now, int(expense["id"])),
+        (total, status, method, match_id, now, now, int(expense["id"])),
     )
 
 
@@ -697,18 +700,18 @@ def set_return_side(conn, refund, original, status: str, method: str, now: str) 
         """
         UPDATE transactions
         SET refund_match_status = ?, refund_match_tx_id = ?, refund_candidate = 1,
-            refund_match_method = ?, updated_at = ?
+            refund_match_method = ?, refund_updated_at = ?, updated_at = ?
         WHERE id = ?
         """,
-        (status, int(original["id"]), method, now, int(refund["id"])),
+        (status, int(original["id"]), method, now, now, int(refund["id"])),
     )
 
 
 def mark_rejected(
     conn, tx_id: int, now: str, *, drop_candidate: bool = False, clear_match: bool = True, method: str | None = None
 ) -> None:
-    parts = ["refund_match_status = 'rejected'", "updated_at = ?"]
-    args: list = [now]
+    parts = ["refund_match_status = 'rejected'", "refund_updated_at = ?", "updated_at = ?"]
+    args: list = [now, now]
     if drop_candidate:
         parts.insert(0, "refund_candidate = 0")
     if method is not None:
@@ -739,7 +742,7 @@ def link_method(original: sqlite3.Row, refund) -> str:
 def income_refunds(conn) -> list[sqlite3.Row]:
     return [
         row
-        for row in conn.execute("SELECT * FROM transactions WHERE direction = 'in' ORDER BY transacted_at, id")
+        for row in conn.execute("SELECT * FROM transactions WHERE deleted = 0 AND direction = 'in' ORDER BY transacted_at, id")
         if "退款" in " ".join(str(row[k] or "") for k in ("status", "tx_type", "description", "merchant"))
     ]
 
