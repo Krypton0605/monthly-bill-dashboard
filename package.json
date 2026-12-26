@@ -5,7 +5,7 @@
   "scripts": {
     "build:sidecar": ".venv/bin/python scripts/build_sidecar.py",
     "tauri": "tauri",
-    "build:mac": ".venv/bin/python scripts/build_sidecar.py && tauri build --bundles app"
+    "build:mac": ".venv/bin/python scripts/prepare_icons.py && .venv/bin/python scripts/build_sidecar.py && tauri build --bundles app"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

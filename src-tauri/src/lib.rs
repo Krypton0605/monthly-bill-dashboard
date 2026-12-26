@@ -390,7 +390,7 @@ pub fn run() {
                     return;
                 }
 
-                // Watch sidecar so clicking in-page "退出工作台" exits the Mac app cleanly.
+                // Watch sidecar: if the backend exits on its own, close the Mac app cleanly.
                 loop {
                     if state_for_thread.shutting_down.load(Ordering::SeqCst) {
                         return;

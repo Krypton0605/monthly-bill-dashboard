@@ -17,3 +17,6 @@ src-tauri/target/
 src-tauri/binaries/
 src-tauri/resources/sidecar/
 src-tauri/gen/
+# 由 scripts/prepare_icons.py 从 *.b64 解码生成
+src-tauri/icons/icon.icns
+src-tauri/icons/icon.png

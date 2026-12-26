@@ -759,7 +759,13 @@ def test_desktop_app_bundle_and_quit_button_removed():
     conf_text = conf_path.read_text(encoding="utf-8")
     assert "/Users/" not in conf_text
     assert "/home/" not in conf_text
-    assert (ROOT / "src-tauri" / "icons" / "icon.icns").read_bytes()[:4] == b"icns"
+    import base64
+
+    icons = ROOT / "src-tauri" / "icons"
+    icns = base64.b64decode((icons / "icon.icns.b64").read_text(encoding="ascii"))
+    png = base64.b64decode((icons / "icon.png.b64").read_text(encoding="ascii"))
+    assert icns[:4] == b"icns"
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_merchant_normalization_in_category_and_income_review(client):
