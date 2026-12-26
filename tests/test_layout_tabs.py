@@ -96,6 +96,14 @@ def test_two_tab_layout_and_moved_exports():
     css = (ROOT / "app" / "static" / "styles.css").read_text(encoding="utf-8")
     assert ".mini-calendar .day.has-tx::after" not in css
     assert "body.dialog-open { overflow: hidden; }" in css
+    # Structural check: the rule must be standalone (preceded by a closed rule),
+    # not swallowed by a mangled selector fragment; braces must balance.
+    assert ".mini-calendar .mini-calendar" not in css
+    assert css.count("{") == css.count("}")
+    css_lines = css.splitlines()
+    dialog_idx = next(i for i, l in enumerate(css_lines) if l.startswith("body.dialog-open"))
+    prev = [l for l in css_lines[:dialog_idx] if l.strip()][-1]
+    assert prev.strip().endswith("}")
     assert "overscroll-behavior: contain;" in css
     assert 'classList.add("dialog-open")' in js
     assert 'classList.remove("dialog-open")' in js
