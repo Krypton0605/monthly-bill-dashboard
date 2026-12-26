@@ -11,7 +11,6 @@ const SUB_COLORS = ["#2c5f8a", "#c4552a", "#2f6b52", "#c4892a", "#6b4c7a", "#8d7
 const state = {
   month: "",
   summary: null,
-  selectedDate: null,
   chartMode: "donut",
   homeTab: "overview",
   filter: {
@@ -193,7 +192,6 @@ function renderCalendar(summary) {
     button.type = "button";
     button.className = "day";
     if (day.count) button.classList.add("has-tx");
-    if (day.date === state.selectedDate) button.classList.add("is-selected");
     if (day.date === todayKey) button.classList.add("is-today");
     let ariaLabel = day.date;
     if (day.spending_cents > 0) {
@@ -219,7 +217,7 @@ function renderCalendar(summary) {
       extra.textContent = yuan(day.side_income_cents);
       button.append(extra);
     }
-    button.addEventListener("click", () => selectDay(day.date));
+    button.addEventListener("click", () => openDayDialog(day.date));
     calendar.append(button);
   });
 }
@@ -381,8 +379,7 @@ function trendSvg(summary) {
     const h = (day.spending_cents / max) * innerH;
     const x = left + index * (barW + gap);
     const y = top + innerH - h;
-    const selected = day.date === state.selectedDate;
-    return `<rect data-date="${day.date}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${Math.max(barW, 1).toFixed(2)}" height="${Math.max(h, day.spending_cents ? 2 : 0).toFixed(2)}" rx="2" fill="${selected ? "#9c2f2f" : "#2c5f8a"}" tabindex="0" role="button" aria-label="${day.date} 支出 ${yuan(day.spending_cents)} 元"><title>${day.date} 支出 ${yuan(day.spending_cents)} 元</title></rect>`;
+    return `<rect data-date="${day.date}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${Math.max(barW, 1).toFixed(2)}" height="${Math.max(h, day.spending_cents ? 2 : 0).toFixed(2)}" rx="2" fill="#2c5f8a" tabindex="0" role="button" aria-label="${day.date} 支出 ${yuan(day.spending_cents)} 元"><title>${day.date} 支出 ${yuan(day.spending_cents)} 元</title></rect>`;
   }).join("");
   const labels = days.filter((day) => day.day === 1 || day.day % 5 === 0).map((day) => {
     const index = day.day - 1;
@@ -519,7 +516,6 @@ function renderMiniCalendar(summary) {
     button.type = "button";
     button.className = "day";
     if (day.count) button.classList.add("has-tx");
-    if (day.date === state.selectedDate) button.classList.add("is-selected");
     if (day.date === todayKey) button.classList.add("is-today");
     const spend = day.spending_cents || 0;
     if (spend > 0 && maxSpend > 0) {
@@ -635,15 +631,7 @@ function wireDateStrip() {
 }
 
 async function selectDay(date) {
-  state.selectedDate = date;
-  syncDateStrip();
-  if (state.summary) {
-    renderCalendar(state.summary);
-    renderMiniCalendar(state.summary);
-  }
-  if (state.chartMode === "trend") renderChart();
-  setHomeTab("ledger");
-  await loadFilteredTransactions();
+  await openDayDialog(date);
 }
 
 function transactionList(items, options) {
@@ -1996,7 +1984,6 @@ function confirmMonthWheel() {
 
 function currentFilterBounds() {
   const anchor = state.month || currentMonth();
-  if (state.selectedDate) return { start: state.selectedDate, end: state.selectedDate };
   if (state.filter.preset === "custom" && state.filter.start && state.filter.end) {
     return { start: state.filter.start, end: state.filter.end };
   }
@@ -2343,7 +2330,6 @@ function wireLedgerFilter() {
   panel.querySelectorAll("[data-range]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const preset = btn.dataset.range;
-      state.selectedDate = null;
       syncDateStrip();
       state.filter.preset = preset;
       if (preset === "custom") {
@@ -2374,7 +2360,6 @@ function wireLedgerFilter() {
     });
   });
   const onDateChange = () => {
-    state.selectedDate = null;
     syncDateStrip();
     state.filter.preset = "custom";
     state.filter.start = $("filter-start").value;
@@ -2404,41 +2389,34 @@ async function loadFilteredTransactions() {
   const anchor = state.month || currentMonth();
   let start;
   let end;
-  if (state.selectedDate) {
-    start = state.selectedDate;
-    end = state.selectedDate;
-    syncFilterControls();
-    if (rangeLabel) rangeLabel.textContent = `单日：${start}`;
-  } else {
-    if (state.filter.preset !== "custom") {
-      const computed = rangeForPreset(state.filter.preset, anchor);
-      state.filter.start = computed.start;
-      state.filter.end = computed.end;
-    }
-    syncFilterControls();
-
-    start = state.filter.start;
-    end = state.filter.end;
-    if (!start || !end) {
-      notice.hidden = false;
-      notice.textContent = "请选择完整的开始和结束日期。";
-      subtotal.textContent = "";
-      host.replaceChildren();
-      return;
-    }
-    if (start > end) {
-      const swappedStart = end;
-      const swappedEnd = start;
-      state.filter.start = swappedStart;
-      state.filter.end = swappedEnd;
-      start = swappedStart;
-      end = swappedEnd;
-      syncFilterControls();
-      notice.hidden = false;
-      notice.textContent = `开始日期晚于结束日期，已自动调整为 ${start} 至 ${end}。`;
-    }
-    if (rangeLabel) rangeLabel.textContent = `${start} 至 ${end}`;
+  if (state.filter.preset !== "custom") {
+    const computed = rangeForPreset(state.filter.preset, anchor);
+    state.filter.start = computed.start;
+    state.filter.end = computed.end;
   }
+  syncFilterControls();
+
+  start = state.filter.start;
+  end = state.filter.end;
+  if (!start || !end) {
+    notice.hidden = false;
+    notice.textContent = "请选择完整的开始和结束日期。";
+    subtotal.textContent = "";
+    host.replaceChildren();
+    return;
+  }
+  if (start > end) {
+    const swappedStart = end;
+    const swappedEnd = start;
+    state.filter.start = swappedStart;
+    state.filter.end = swappedEnd;
+    start = swappedStart;
+    end = swappedEnd;
+    syncFilterControls();
+    notice.hidden = false;
+    notice.textContent = `开始日期晚于结束日期，已自动调整为 ${start} 至 ${end}。`;
+  }
+  if (rangeLabel) rangeLabel.textContent = `${start} 至 ${end}`;
   await syncMiniCalendarRange(start, end);
   const query = new URLSearchParams({
     start,

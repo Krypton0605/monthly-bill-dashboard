@@ -96,14 +96,26 @@ def test_two_tab_layout_and_moved_exports():
     css = (ROOT / "app" / "static" / "styles.css").read_text(encoding="utf-8")
     assert ".mini-calendar .day.has-tx::after" not in css
     assert "body.dialog-open { overflow: hidden; }" in css
+    # Structural check: the rule must be standalone (preceded by a closed rule),
+    # not swallowed by a mangled selector fragment; braces must balance.
+    assert ".mini-calendar .mini-calendar" not in css
+    assert css.count("{") == css.count("}")
+    css_lines = css.splitlines()
+    dialog_idx = next(i for i, l in enumerate(css_lines) if l.startswith("body.dialog-open"))
+    prev = [l for l in css_lines[:dialog_idx] if l.strip()][-1]
+    assert prev.strip().endswith("}")
     assert "overscroll-behavior: contain;" in css
     assert 'classList.add("dialog-open")' in js
     assert 'classList.remove("dialog-open")' in js
 
-    # Cross-tab behavior and non-persistence on refresh
+    # Day click opens the day-detail modal in place (no tab switch, no filter change)
+    # and non-persistence on refresh
     select_fn = js.split("async function selectDay(", 1)[1].split("\nfunction ", 1)[0]
-    assert 'setHomeTab("ledger")' in select_fn
-    assert "loadFilteredTransactions()" in select_fn
+    assert "openDayDialog(date)" in select_fn
+    assert 'setHomeTab("ledger")' not in select_fn
+    assert "loadFilteredTransactions()" not in select_fn
+    assert "selectedDate" not in js
+    assert "is-selected" not in css
     assert "localStorage" not in js
     assert "sessionStorage" not in js
 
