@@ -54,7 +54,7 @@ def test_two_tab_layout_and_moved_exports():
     assert "退款 / 已冲减" in js
     assert "（已退款）" in js
     assert "（退款 ¥${yuan(tx.refund_offset_cents)}）" in js
-    save_cat_fn = js.split("async function saveRowCategory(", 1)[1].split("function rowNoteToggle(", 1)[0]
+    save_cat_fn = js.split("async function saveRowCategory(", 1)[1].split("function rowNoteEditor(", 1)[0]
     assert "miniCalMonth && miniCalMonth !== state.month" in save_cat_fn
     assert "await fetchMiniCalSummary(miniCalMonth)" in save_cat_fn
     assert "await syncMiniCalendarRange(start, end);" in js

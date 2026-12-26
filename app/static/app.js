@@ -584,6 +584,7 @@ function renderMiniCalendar(summary) {
 
 let dayDialogDate = null;
 let dayDialogDirty = false;
+let dayDialogReturnFocus = null;
 
 function daySpendingFromSummary(date) {
   const month = (date || "").slice(0, 7);
@@ -632,6 +633,7 @@ async function loadDayDialog(date) {
 async function openDayDialog(date) {
   const dialog = $("day-dialog");
   if (!dialog) return;
+  dayDialogReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   dayDialogDate = date;
   dayDialogDirty = false;
   if (typeof dialog.showModal === "function") {
@@ -639,7 +641,7 @@ async function openDayDialog(date) {
   } else {
     dialog.setAttribute("open", "");
   }
-  if (document.activeElement && typeof document.activeElement.blur === "function") {
+  if (!document.body.classList.contains("using-keyboard") && document.activeElement && typeof document.activeElement.blur === "function") {
     document.activeElement.blur();
   }
   document.body.classList.add("dialog-open");
@@ -657,15 +659,26 @@ function wireDayDialog() {
   dialog.addEventListener("close", () => {
     document.body.classList.remove("dialog-open");
     const shouldRefresh = dayDialogDirty;
+    const returnEl = dayDialogReturnFocus;
     dayDialogDirty = false;
     dayDialogDate = null;
-    requestAnimationFrame(() => {
-      if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === "function") {
-        document.activeElement.blur();
-      }
-    });
+    dayDialogReturnFocus = null;
+    if (returnEl && returnEl.isConnected) {
+      returnEl.focus({ preventScroll: true });
+    }
     if (shouldRefresh) loadFilteredTransactions();
   });
+}
+
+function wireFocusMode() {
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Tab" || event.key.startsWith("Arrow")) {
+      document.body.classList.add("using-keyboard");
+    }
+  }, true);
+  window.addEventListener("pointerdown", () => {
+    document.body.classList.remove("using-keyboard");
+  }, true);
 }
 
 function wireDateStrip() {
@@ -673,6 +686,7 @@ function wireDateStrip() {
   const nextBtn = $("mini-cal-next");
   if (prevBtn) prevBtn.addEventListener("click", () => shiftMiniCalendar(-1));
   if (nextBtn) nextBtn.addEventListener("click", () => shiftMiniCalendar(1));
+  wireFocusMode();
   wireDayDialog();
   wireTxDetailDialog();
 }
@@ -717,10 +731,20 @@ function dateGroupCards(items, options) {
     title.textContent = shortDateTitle(dateKey);
     const stats = document.createElement("span");
     stats.className = "day-group-stats";
+    const isCategoryFiltered = Boolean(
+      (state.filter.direction === "out" && state.filter.expenseCategory)
+      || (state.filter.direction === "in" && state.filter.incomeBucket)
+    );
     const statParts = [];
-    if (daySpend > 0) statParts.push(`支 ¥${yuan(daySpend, true)}`);
-    if (dayIncome > 0) statParts.push(`收 ¥${yuan(dayIncome, true)}`);
-    stats.textContent = statParts.join(" · ");
+    if (state.filter.direction === "in") {
+      statParts.push(`收入 ¥${yuan(dayIncome, true)}`);
+    } else if (state.filter.direction === "out") {
+      statParts.push(`净支 ¥${yuan(daySpend, true)}`);
+    } else {
+      statParts.push(`净支 ¥${yuan(daySpend, true)}`);
+      if (dayIncome > 0) statParts.push(`收 ¥${yuan(dayIncome, true)}`);
+    }
+    stats.textContent = statParts.join(" · ") + (isCategoryFiltered ? "（仅当前筛选）" : "");
     head.append(title, stats);
     card.append(head, transactionList(groupItems, { ...options, showDate: false, detailModal: true }));
     wrap.append(card);
@@ -857,14 +881,25 @@ function renderTxDetailBody(tx, options) {
   let catSummary = "—";
   if (tx.direction === "out") {
     if (tx.counts_as_spending) {
-      const base = tx.category ? `${tx.category} / ${tx.subcategory || "其他"}` : "未分类";
-      catSummary = `${base}（${tx.category_origin === "confirmed" ? "已确认" : "未确认"}）`;
+      const suggested = tx.category ? `${tx.category} / ${tx.subcategory || "其他"}` : "";
+      if (tx.category_origin === "confirmed" && suggested) {
+        catSummary = suggested;
+      } else if (suggested) {
+        catSummary = `未分类（建议：${suggested}）`;
+      } else {
+        catSummary = "未分类";
+      }
     } else {
       catSummary = tx.platform_category ? `${tx.platform_category}（未计入）` : "未计入";
     }
   } else if (tx.direction === "in") {
-    const base = tx.income_bucket || tx.income_category || "待定";
-    catSummary = `${base}（${tx.income_bucket_origin === "confirmed" ? "已确认" : "未确认"}）`;
+    if (tx.income_bucket_origin === "confirmed" && tx.income_bucket) {
+      catSummary = tx.income_bucket;
+    } else if (tx.income_bucket) {
+      catSummary = `待定（建议：${tx.income_bucket}）`;
+    } else {
+      catSummary = "待定";
+    }
   }
   metaCard.append(detailKvRow("当前分类", catSummary));
   if (tx.description) metaCard.append(detailKvRow("商品说明", tx.description));
@@ -876,8 +911,9 @@ function renderTxDetailBody(tx, options) {
 async function openTxDetailDialog(tx, options) {
   const dialog = $("tx-detail-dialog");
   if (!dialog) return;
+  const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   if (tx.direction === "out") await loadLedgerSubcategories();
-  txDetailState = { tx, options: options || {}, dirty: false };
+  txDetailState = { tx, options: options || {}, returnFocus };
   const notice = $("tx-detail-notice");
   if (notice) {
     notice.hidden = true;
@@ -889,7 +925,7 @@ async function openTxDetailDialog(tx, options) {
   } else {
     dialog.setAttribute("open", "");
   }
-  if (document.activeElement && typeof document.activeElement.blur === "function") {
+  if (!document.body.classList.contains("using-keyboard") && document.activeElement && typeof document.activeElement.blur === "function") {
     document.activeElement.blur();
   }
   document.body.classList.add("dialog-open");
@@ -936,12 +972,18 @@ function wireTxDetailDialog() {
     if (!dayDlg || !dayDlg.open) {
       document.body.classList.remove("dialog-open");
     }
+    const prevState = txDetailState;
     txDetailState = null;
-    requestAnimationFrame(() => {
-      if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === "function") {
-        document.activeElement.blur();
+    if (prevState) {
+      let target = prevState.returnFocus;
+      if ((!target || !target.isConnected) && prevState.tx && prevState.tx.id != null) {
+        const scope = (dayDlg && dayDlg.open) ? dayDlg : $("filter-list");
+        if (scope) target = scope.querySelector(`[data-tx-id="${prevState.tx.id}"]`);
       }
-    });
+      if (target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    }
   });
 }
 
@@ -962,6 +1004,7 @@ function transactionItem(tx, options) {
   const li = document.createElement("li");
   if (detailModal) {
     li.className = "tx tx-readonly";
+    li.dataset.txId = String(tx.id);
     li.tabIndex = 0;
     li.setAttribute("role", "button");
     const open = () => openTxDetailDialog(tx, options);
@@ -1056,14 +1099,7 @@ function transactionItem(tx, options) {
       money.append(refundNote);
     }
   }
-  if (!detailModal && options && options.editable && (tx.direction === "in" || tx.direction === "out")) {
-    const control = rowCategoryToggle(tx, options);
-    const noteControl = rowNoteToggle(tx, options);
-    rowActions.append(control.toggle, noteControl.toggle);
-    body.append(control.editor);
-    body.append(noteControl.editor);
-  }
-  // 「退款待确认」 stays at the far right of the tag row, after 「改分类」 and 「备注」.
+  // 「退款待确认」 stays at the far right of the tag row on non-detail lists.
   if (pendingRefund) rowActions.append(pendingRefund);
   if (rowActions.childElementCount) tagsRow.append(rowActions);
   if (detailModal) {
@@ -1204,25 +1240,6 @@ async function saveRowCategory(url, payload, actions, options) {
   }
 }
 
-function rowNoteToggle(tx, options) {
-  const hasNote = Boolean(tx.user_note);
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.className = hasNote ? "tag row-edit-toggle has-note" : "tag row-edit-toggle";
-  const closedLabel = hasNote ? "改备注" : "备注";
-  toggle.textContent = closedLabel;
-  toggle.setAttribute("aria-expanded", "false");
-  const editor = rowNoteEditor(tx, options);
-  editor.hidden = true;
-  toggle.addEventListener("click", () => {
-    const opening = editor.hidden;
-    editor.hidden = !opening;
-    toggle.setAttribute("aria-expanded", opening ? "true" : "false");
-    toggle.textContent = opening ? "收起" : closedLabel;
-  });
-  return { toggle, editor };
-}
-
 function rowNoteEditor(tx, options) {
   const wrap = document.createElement("div");
   wrap.className = "row-note-editor";
@@ -1330,23 +1347,6 @@ async function saveRowNote(txId, userNote, actions, options) {
     return;
   }
   await loadFilteredTransactions();
-}
-
-function rowCategoryToggle(tx, options) {
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.className = "tag row-edit-toggle";
-  toggle.textContent = "改分类";
-  toggle.setAttribute("aria-expanded", "false");
-  const editor = tx.direction === "in" ? rowIncomeEditor(tx, options) : rowExpenseEditor(tx, options);
-  editor.hidden = true;
-  toggle.addEventListener("click", () => {
-    const opening = editor.hidden;
-    editor.hidden = !opening;
-    toggle.setAttribute("aria-expanded", opening ? "true" : "false");
-    toggle.textContent = opening ? "收起" : "改分类";
-  });
-  return { toggle, editor };
 }
 
 function rowIncomeEditor(tx, options) {
@@ -3006,7 +3006,7 @@ async function loadFilteredTransactions() {
     if (data.transactions.some((tx) => tx.direction === "out")) await loadLedgerSubcategories();
     renderIncomeCategories(data);
     renderExpenseCategories(data);
-    const prefix = `当前筛选小计（仅当前筛选口径，不影响上方总览）：共 ${data.count} 笔`;
+    const prefix = `当前筛选小计（原始金额口径，不影响上方总览）：共 ${data.count} 笔`;
     if (data.direction === "in") {
       subtotal.textContent = `${prefix} · 收入合计 ${yuan(data.in_cents, true)} 元`;
     } else if (data.direction === "out") {

@@ -126,11 +126,12 @@ def test_row_change_does_not_touch_review_queues(client):
 
 def test_row_category_controls_start_collapsed(client):
     js = client.get("/static/app.js").text
-    assert "function rowCategoryToggle" in js
-    assert "editor.hidden = true" in js
-    assert 'toggle.textContent = "改分类"' in js
-    assert "rowActions.append(control.toggle, noteControl.toggle)" in js
-    assert 'toggle.className = "tag row-edit-toggle"' in js
+    assert "function rowCategoryToggle" not in js
+    assert "function rowNoteToggle" not in js
+    assert "function openTxDetailDialog(" in js
+    assert "rowExpenseEditor(tx, detailOpts)" in js
+    assert "rowIncomeEditor(tx, detailOpts)" in js
+    assert "rowNoteEditor(tx, detailOpts)" in js
 
 
 def test_review_category_returns_updated_count_and_remembered_merchant(tmp_path):

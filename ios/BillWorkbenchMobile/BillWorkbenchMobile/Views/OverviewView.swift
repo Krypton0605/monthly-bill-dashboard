@@ -1,7 +1,7 @@
 import Charts
 import SwiftUI
 
-/// Tab 1: 总览 — monthly net spending, confirmed side/yuebao income,
+/// Tab 1: 总览 — monthly net spending,
 /// category donut chart + breakdown list, and daily trend bar chart.
 struct OverviewView: View {
     @ObservedObject var store: LedgerStore
@@ -28,7 +28,7 @@ struct OverviewView: View {
                     categoryBreakdownCard
                     dailyTrendCard
 
-                    Text("口径：支出净额已扣减已确认退款；未确认分类归入「未分类」；外快仅统计已确认流水。")
+                    Text("口径：支出净额已扣减已确认退款；未确认分类归入「未分类」。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(LedgerTheme.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
