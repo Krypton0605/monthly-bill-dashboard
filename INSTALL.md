@@ -15,8 +15,8 @@
 
 1. 下载 `BillWorkbenchMobile-iOS-source.zip` 并解压
 2. 用 Xcode 打开里面的工程
-3. 选你自己的 Apple ID 签名（免费账号即可），连上 iPhone 点运行
-4. iPhone 上先开开发者模式：设置 → 隐私与安全性 → 开发者模式，打开后重启
+3. iPhone 上先开开发者模式：设置 → 隐私与安全性 → 开发者模式，打开后重启
+4. 选你自己的 Apple ID 签名（免费账号即可），连上 iPhone 点运行
 5. 第一次打开如果提示不受信任：设置 → 通用 → VPN 与设备管理，信任你的开发者证书
 6. 免费签名 7 天过期，过期后重新运行一次即可。只要不卸载 app、不改 Bundle Identifier，数据不丢
 7. 同步是双向的：Mac 自动把数据写到 iCloud Drive，iPhone 选那个文件读取；手机上改分类、备注或删除也会写回 iCloud，Mac 打开或刷新时合并
