@@ -15,6 +15,10 @@
 
 这一版不做：非官方抓取、替你在 App 里点导出、实时记账、预算和资产。
 
+## 安装
+
+Mac / iPhone / Android 安装步骤见 [INSTALL.md](INSTALL.md)，下载在 [Releases](https://github.com/Krypton0605/monthly-bill-dashboard/releases)。
+
 ## 环境
 
 需要 Python 3.11 或更新版本。macOS 和 Windows 都用下面的虚拟环境。数据文件会出现在仓库里的 `data/workbench.sqlite`，只留在这台电脑上。
