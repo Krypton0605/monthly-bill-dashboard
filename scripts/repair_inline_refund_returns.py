@@ -82,8 +82,9 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def find_repairs(conn: sqlite3.Connection) -> list[tuple[str, sqlite3.Row, sqlite3.Row, str]]:
+def find_repairs(conn: sqlite3.Connection) -> tuple[list[tuple[str, sqlite3.Row, sqlite3.Row, str]], int]:
     repairs = []
+    skipped_weak_rule = 0
     expenses = conn.execute(
         """
         SELECT * FROM transactions
@@ -110,6 +111,8 @@ def find_repairs(conn: sqlite3.Connection) -> list[tuple[str, sqlite3.Row, sqlit
         if refund is None or int(refund["id"]) in claimed:
             refund, method = _dismissed_return(conn, expense, stated, claimed)
         if refund is None:
+            if old_weak_fallback_would_bind(conn, expense, stated, claimed):
+                skipped_weak_rule += 1
             continue
         feature = (
             "confirmed_inline_then_dismissed_return"
@@ -122,31 +125,65 @@ def find_repairs(conn: sqlite3.Connection) -> list[tuple[str, sqlite3.Row, sqlit
         }:
             continue
         if method_bucket(method) == "weak_rule":
+            skipped_weak_rule += 1
             continue
         claimed.add(int(refund["id"]))
         repairs.append((feature, expense, refund, method))
-    return repairs
+    return repairs, skipped_weak_rule
 
 
-def method_bucket(method: str | None) -> str:
-    if method in ORDER_METHODS:
-        return "order_id"
-    if method in MERCHANT_METHODS:
-        return "merchant_close"
-    if method in TRANSFER_METHODS:
-        return "transfer_score"
-    return "weak_rule"
+def old_weak_fallback_would_bind(conn, expense, stated: int, claimed: set[int]) -> bool:
+    """True when the removed unique-amount fallback would have bound this expense.
+
+    That old rule bound a unique same-amount return even when the merchant was
+    not close, no order id was shared, and the transfer score was below threshold.
+    """
+    from app.refunds import (
+        TRANSFER_SCORE_THRESHOLD,
+        Once,
+        guess_returns,
+        has_active_link,
+        merchants_close,
+        order_keys,
+        rival_originals,
+        transfer_score,
+        tx,
+    )
+
+    guess = guess_returns(conn, expense, stated)
+    rows = []
+    for brief_row in guess.get("refund_returns") or []:
+        row = tx(conn, int(brief_row["id"]))
+        if row is None or int(row["id"]) in claimed or has_active_link(conn, int(row["id"])):
+            continue
+        rows.append(row)
+    if len(rows) == 1:
+        refund = rows[0]
+        if order_keys(expense) & order_keys(refund):
+            return False
+        if merchants_close(expense["merchant"], refund["merchant"]):
+            return False
+        if transfer_score(expense, refund) >= TRANSFER_SCORE_THRESHOLD:
+            return False
+        return (
+            not rival_originals(conn, expense, refund, stated)
+            and len(Once(conn).window_returns(expense, stated, unbound_only=True)) == 1
+        )
+
+    hits = _dismissed_amount_hits(conn, expense, stated, claimed)
+    if len(hits) != 1:
+        return False
+    refund = hits[0]
+    if order_keys(expense) & order_keys(refund):
+        return False
+    if merchants_close(expense["merchant"], refund["merchant"]):
+        return False
+    if transfer_score(expense, refund) >= TRANSFER_SCORE_THRESHOLD:
+        return False
+    return True
 
 
-def method_counts(repairs: list[tuple[str, sqlite3.Row, sqlite3.Row, str]]) -> dict[str, int]:
-    counts = {"order_id": 0, "merchant_close": 0, "transfer_score": 0, "weak_rule": 0}
-    for _feature, _expense, _refund, method in repairs:
-        counts[method_bucket(method)] += 1
-    return counts
-
-
-def _dismissed_return(conn, expense, stated: int, claimed: set[int]):
-    """Match a dismissed return the live guesser may skip after candidate=0."""
+def _dismissed_amount_hits(conn, expense, stated: int, claimed: set[int]) -> list[sqlite3.Row]:
     from app.refunds import TRANSFER_CLOCK_SKEW, WINDOW, parse_time
 
     start = parse_time(expense["transacted_at"]) - TRANSFER_CLOCK_SKEW
@@ -170,6 +207,29 @@ def _dismissed_return(conn, expense, stated: int, claimed: set[int]):
         if "退款" not in blob:
             continue
         hits.append(row)
+    return hits
+
+
+def method_bucket(method: str | None) -> str:
+    if method in ORDER_METHODS:
+        return "order_id"
+    if method in MERCHANT_METHODS:
+        return "merchant_close"
+    if method in TRANSFER_METHODS:
+        return "transfer_score"
+    return "weak_rule"
+
+
+def method_counts(repairs: list[tuple[str, sqlite3.Row, sqlite3.Row, str]]) -> dict[str, int]:
+    counts = {"order_id": 0, "merchant_close": 0, "transfer_score": 0, "weak_rule": 0}
+    for _feature, _expense, _refund, method in repairs:
+        counts[method_bucket(method)] += 1
+    return counts
+
+
+def _dismissed_return(conn, expense, stated: int, claimed: set[int]):
+    """Match a dismissed return the live guesser may skip after candidate=0."""
+    hits = _dismissed_amount_hits(conn, expense, stated, claimed)
     allowed = []
     for row in hits:
         method = allowed_repair_method(conn, expense, row)
@@ -288,6 +348,7 @@ def format_report(payload: dict) -> str:
         f"  merchant_close: {payload['methods']['merchant_close']}",
         f"  transfer_score: {payload['methods']['transfer_score']}",
         f"  weak_rule: {payload['methods']['weak_rule']}",
+        f"skipped_weak_rule: {payload['skipped_weak_rule']}",
         f"would_bind: {payload['would_bind']}",
         f"changed: {payload['changed']}",
         f"work_db: {payload['work_db']}",
@@ -348,7 +409,7 @@ def run(db_path: Path, *, apply: bool, backup_dir: Path | None, work_db: Path | 
     work_counts = table_counts(work)
     repairs_conn = _connect(work)
     try:
-        repairs = find_repairs(repairs_conn)
+        repairs, skipped_weak_rule = find_repairs(repairs_conn)
         features = {
             "confirmed_inline_unbound_return": sum(1 for item in repairs if item[0] == "confirmed_inline_unbound_return"),
             "confirmed_inline_then_dismissed_return": sum(
@@ -362,7 +423,7 @@ def run(db_path: Path, *, apply: bool, backup_dir: Path | None, work_db: Path | 
                 changed += apply_repair(repairs_conn, expense, refund, method, now)
             repairs_conn.commit()
             if apply:
-                leftover = find_repairs(repairs_conn)
+                leftover, _skipped = find_repairs(repairs_conn)
                 if leftover:
                     raise SystemExit("repair did not settle every identified row")
         payload = {
@@ -373,6 +434,7 @@ def run(db_path: Path, *, apply: bool, backup_dir: Path | None, work_db: Path | 
             "counts": table_counts(work) if apply else work_counts,
             "features": features,
             "methods": method_counts(repairs),
+            "skipped_weak_rule": skipped_weak_rule,
             "would_bind": len(repairs),
             "changed": changed if apply else 0,
             "work_db": str(work),

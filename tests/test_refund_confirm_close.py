@@ -304,10 +304,12 @@ def test_repair_script_dry_run_apply_and_second_pass_is_noop(tmp_path):
     assert dry["features"]["confirmed_inline_unbound_return"] == 1
     assert dry["methods"]["merchant_close"] == 1
     assert dry["methods"]["weak_rule"] == 0
+    assert dry["skipped_weak_rule"] == 0
     assert dry["changed"] == 0
     report = format_report(dry)
     assert "methods:" in report
     assert "  weak_rule: 0" in report
+    assert "skipped_weak_rule: 0" in report
     assert "虚构" not in report
     assert "30.00" not in report
     source_links = sqlite3.connect(source).execute("SELECT COUNT(*) FROM refund_links").fetchone()[0]
@@ -347,6 +349,7 @@ def test_repair_script_restores_dismissed_return_without_counting_income(tmp_pat
     assert refund["refund_updated_at"] > "2026-12-09T00:00:00.000Z"
     assert dry["methods"]["merchant_close"] == 1
     assert dry["methods"]["weak_rule"] == 0
+    assert dry["skipped_weak_rule"] == 0
 
 
 def test_repair_script_does_not_bind_dismissed_unique_amount_mismatch(tmp_path):
@@ -394,6 +397,16 @@ def test_repair_script_does_not_bind_dismissed_unique_amount_mismatch(tmp_path):
     assert dry["methods"]["order_id"] == 0
     assert dry["methods"]["merchant_close"] == 0
     assert dry["methods"]["transfer_score"] == 0
+    assert dry["skipped_weak_rule"] == 1
+    report = format_report(dry)
+    assert "skipped_weak_rule: 1" in report
+    assert "虚构" not in report
+    assert "32.00" not in report
+    applied = repair_run(db, apply=True, backup_dir=tmp_path / "weak-apply", work_db=None)
+    assert applied["changed"] == 0
+    assert applied["skipped_weak_rule"] == 1
+    work = Path(applied["work_db"])
+    assert sqlite3.connect(work).execute("SELECT COUNT(*) FROM refund_links").fetchone()[0] == 0
 
 
 def _source_fingerprint(path: Path) -> tuple[int, int]:
