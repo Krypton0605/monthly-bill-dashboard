@@ -6,7 +6,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 
-from scripts.repair_inline_refund_returns import run as repair_run
+from scripts.repair_inline_refund_returns import format_report, run as repair_run
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -137,6 +137,72 @@ def test_transfer_multiple_same_amount_does_not_preselect(client):
     assert client.get("/api/summary?month=2026-12").json()["spending_cents"] == 10000
 
 
+def test_inline_confirm_does_not_bind_unique_amount_when_merchant_differs(client):
+    _upload(
+        client,
+        [
+            ("2026-12-09 10:00:00", "商户消费", "虚构面馆总店", "牛肉面", "支出", "32.00", "零钱", "已全额退款", "EXP-W", "/", "/"),
+            ("2026-12-09 18:00:00", "退款", "另一名称", "退款", "收入", "32.00", "零钱", "已全额退款", "RET-W", "/", "/"),
+        ],
+        "weak-amount.xlsx",
+    )
+    inline = next(item for item in _cases(client, "2026-12") if item["kind"] == "inline")
+    confirmed = client.post("/api/review/refund", json={"action": "confirm_inline", "tx_id": inline["original"]["id"]})
+    assert confirmed.status_code == 200, confirmed.text
+    assert client.get("/api/summary?month=2026-12").json()["spending_cents"] == 0
+    refund = next(item for item in client.get("/api/days/2026-12-09").json()["transactions"] if item["direction"] == "in")
+    assert refund["refund_status"] == "none"
+    unmatched = [item for item in _cases(client, "2026-12") if item["kind"] == "unmatched"]
+    assert len(unmatched) == 1
+    assert unmatched[0]["refund"]["id"] == refund["id"]
+
+
+def test_transfer_same_minute_blank_remarks_old_seventy_is_not_a_candidate(client):
+    _upload(
+        client,
+        [
+            ("2026-12-20 10:00:05", "转账", "虚构好友丁", "转账退款", "支出", "50.00", "零钱", "支付成功", "TOUT-70", "/", "/"),
+            ("2026-12-20 10:00:40", "转账", "", "转账退款", "收入", "50.00", "/", "已全额退款", "TIN-70", "/", "/"),
+        ],
+        "transfer-blank-remarks.xlsx",
+    )
+    cases = _cases(client, "2026-12")
+    assert [item["kind"] for item in cases] == ["unmatched"]
+    assert cases[0]["original_candidates"] == []
+    assert client.get("/api/summary?month=2026-12").json()["spending_cents"] == 5000
+
+
+def test_transfer_return_more_than_two_minutes_early_is_not_a_candidate(client):
+    _upload(
+        client,
+        [
+            ("2026-12-20 10:03:00", "转账", "虚构好友丁", "转账退款", "支出", "50.00", "零钱", "支付成功", "TOUT-EARLY", "/", "晚饭AA"),
+            ("2026-12-20 10:00:00", "转账", "", "转账退款", "收入", "50.00", "/", "已全额退款", "TIN-EARLY", "/", "晚饭AA"),
+        ],
+        "transfer-too-early.xlsx",
+    )
+    cases = _cases(client, "2026-12")
+    assert [item["kind"] for item in cases] == ["unmatched"]
+    assert cases[0]["original_candidates"] == []
+    assert client.get("/api/summary?month=2026-12").json()["spending_cents"] == 5000
+
+
+def test_transfer_return_two_minutes_early_with_score_is_suspected_not_deducted(client):
+    _upload(
+        client,
+        [
+            ("2026-12-20 10:02:00", "转账", "虚构好友丁", "转账退款", "支出", "50.00", "零钱", "支付成功", "TOUT-SKEW", "/", "晚饭AA"),
+            ("2026-12-20 10:00:00", "转账", "", "转账退款", "收入", "50.00", "/", "已全额退款", "TIN-SKEW", "/", "晚饭AA"),
+        ],
+        "transfer-skew.xlsx",
+    )
+    cases = _cases(client, "2026-12")
+    assert len(cases) == 1
+    assert cases[0]["kind"] == "pair"
+    assert cases[0]["method"] == "transfer_amount_time_remark"
+    assert client.get("/api/summary?month=2026-12").json()["spending_cents"] == 5000
+
+
 def test_normal_aa_receipt_is_not_a_transfer_refund_candidate(client):
     _upload(
         client,
@@ -191,7 +257,9 @@ def _broken_inline_db(tmp_path, *, dismissed: bool) -> Path:
     from fastapi.testclient import TestClient
     from app.main import create_app
 
-    db = tmp_path / "broken.sqlite"
+    live = tmp_path / "live"
+    live.mkdir()
+    db = live / "broken.sqlite"
     app = create_app(db, icloud_sync_path=tmp_path / "sync.json")
     with TestClient(app) as client:
         _upload(
@@ -234,7 +302,14 @@ def test_repair_script_dry_run_apply_and_second_pass_is_noop(tmp_path):
     dry = repair_run(source, apply=False, backup_dir=backup_dir, work_db=None)
     assert dry["mode"] == "dry-run"
     assert dry["features"]["confirmed_inline_unbound_return"] == 1
+    assert dry["methods"]["merchant_close"] == 1
+    assert dry["methods"]["weak_rule"] == 0
     assert dry["changed"] == 0
+    report = format_report(dry)
+    assert "methods:" in report
+    assert "  weak_rule: 0" in report
+    assert "虚构" not in report
+    assert "30.00" not in report
     source_links = sqlite3.connect(source).execute("SELECT COUNT(*) FROM refund_links").fetchone()[0]
     assert source_links == 0
 
@@ -251,11 +326,7 @@ def test_repair_script_dry_run_apply_and_second_pass_is_noop(tmp_path):
     second = repair_run(work, apply=True, backup_dir=tmp_path / "repair-second", work_db=None)
     assert second["would_bind"] == 0
     assert second["changed"] == 0
-    report = (
-        f"mode: {dry['mode']}\n"
-        f"features:\n  confirmed_inline_unbound_return: {dry['features']['confirmed_inline_unbound_return']}\n"
-    )
-    assert "虚构" not in report
+    assert "虚构" not in str(dry)
     assert "30.00" not in str(dry)
 
 
@@ -274,3 +345,100 @@ def test_repair_script_restores_dismissed_return_without_counting_income(tmp_pat
     assert refund["refund_candidate"] == 1
     assert expense["refund_offset_cents"] == 3000
     assert refund["refund_updated_at"] > "2026-12-09T00:00:00.000Z"
+    assert dry["methods"]["merchant_close"] == 1
+    assert dry["methods"]["weak_rule"] == 0
+
+
+def test_repair_script_does_not_bind_dismissed_unique_amount_mismatch(tmp_path):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    live = tmp_path / "live"
+    live.mkdir()
+    db = live / "weak.sqlite"
+    app = create_app(db, icloud_sync_path=tmp_path / "sync.json")
+    with TestClient(app) as client:
+        _upload(
+            client,
+            [
+                ("2026-12-09 10:00:00", "商户消费", "虚构面馆总店", "牛肉面", "支出", "32.00", "零钱", "已全额退款", "EXP-WR", "/", "/"),
+                ("2026-12-09 18:00:00", "退款", "另一名称", "退款", "收入", "32.00", "零钱", "已全额退款", "RET-WR", "/", "/"),
+            ],
+            "weak-repair.xlsx",
+        )
+    conn = sqlite3.connect(db)
+    expense_id, refund_id = [row[0] for row in conn.execute("SELECT id FROM transactions ORDER BY id")]
+    now = "2026-12-09T00:00:00.000Z"
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_offset_cents = 3200, refund_match_status = 'confirmed', refund_candidate = 1,
+            refund_match_method = 'inline_column', refund_updated_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (now, now, expense_id),
+    )
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_candidate = 0, refund_match_status = 'rejected', refund_updated_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (now, now, refund_id),
+    )
+    conn.commit()
+    conn.close()
+    dry = repair_run(db, apply=False, backup_dir=tmp_path / "weak-dry", work_db=None)
+    assert dry["would_bind"] == 0
+    assert dry["methods"]["weak_rule"] == 0
+    assert dry["methods"]["order_id"] == 0
+    assert dry["methods"]["merchant_close"] == 0
+    assert dry["methods"]["transfer_score"] == 0
+
+
+def _source_fingerprint(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    links = sqlite3.connect(path).execute("SELECT COUNT(*) FROM refund_links").fetchone()[0]
+    return stat.st_mtime_ns, links
+
+
+def test_repair_script_rejects_unsafe_paths_without_writing(tmp_path):
+    source = _broken_inline_db(tmp_path, dismissed=False)
+    before = _source_fingerprint(source)
+    unsafe_cases = [
+        {"backup_dir": tmp_path / "ok-out", "work_db": source},
+        {"backup_dir": source.parent, "work_db": None},
+        {"backup_dir": ROOT / "data" / "repair-should-not-write", "work_db": None},
+        {"backup_dir": ROOT / "repair-should-not-write", "work_db": None},
+        {
+            "backup_dir": Path.home()
+            / "Library"
+            / "Application Support"
+            / "local.krypton.billworkbench"
+            / "repair-should-not-write",
+            "work_db": None,
+        },
+        {"backup_dir": tmp_path / "ok-out-2", "work_db": source.parent / "work.sqlite"},
+    ]
+    for case in unsafe_cases:
+        try:
+            repair_run(source, apply=True, backup_dir=case["backup_dir"], work_db=case["work_db"])
+            raise AssertionError(f"unsafe path was accepted: {case}")
+        except SystemExit:
+            pass
+        assert _source_fingerprint(source) == before
+        if case["backup_dir"] is not None:
+            assert not (case["backup_dir"] / "ledger-backup.sqlite").exists()
+            assert not (case["backup_dir"] / "ledger-work.sqlite").exists()
+        if case["work_db"] is not None and case["work_db"] != source:
+            assert not case["work_db"].exists()
+    assert not (ROOT / "data" / "repair-should-not-write").exists()
+    assert not (ROOT / "repair-should-not-write").exists()
+    mac_dir = (
+        Path.home()
+        / "Library"
+        / "Application Support"
+        / "local.krypton.billworkbench"
+        / "repair-should-not-write"
+    )
+    assert not mac_dir.exists()

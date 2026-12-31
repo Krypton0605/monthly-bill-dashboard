@@ -36,9 +36,15 @@ if str(ROOT) not in sys.path:
 from app.db import utc_now  # noqa: E402
 from app.refunds import (  # noqa: E402
     STATED_REFUND_NOTE,
+    TRANSFER_METHOD,
     stated_cents,
     unique_return_for_confirm,
 )
+
+MAC_APP_DATA = Path.home() / "Library" / "Application Support" / "local.krypton.billworkbench"
+ORDER_METHODS = {"order_id", "merchant_order"}
+MERCHANT_METHODS = {"merchant_amount_window"}
+TRANSFER_METHODS = {TRANSFER_METHOD}
 
 
 def copy_sqlite(source: Path, dest: Path) -> None:
@@ -115,27 +121,36 @@ def find_repairs(conn: sqlite3.Connection) -> list[tuple[str, sqlite3.Row, sqlit
             "partial",
         }:
             continue
+        if method_bucket(method) == "weak_rule":
+            continue
         claimed.add(int(refund["id"]))
-        repairs.append((feature, expense, refund, method or "merchant_amount_window"))
+        repairs.append((feature, expense, refund, method))
     return repairs
+
+
+def method_bucket(method: str | None) -> str:
+    if method in ORDER_METHODS:
+        return "order_id"
+    if method in MERCHANT_METHODS:
+        return "merchant_close"
+    if method in TRANSFER_METHODS:
+        return "transfer_score"
+    return "weak_rule"
+
+
+def method_counts(repairs: list[tuple[str, sqlite3.Row, sqlite3.Row, str]]) -> dict[str, int]:
+    counts = {"order_id": 0, "merchant_close": 0, "transfer_score": 0, "weak_rule": 0}
+    for _feature, _expense, _refund, method in repairs:
+        counts[method_bucket(method)] += 1
+    return counts
 
 
 def _dismissed_return(conn, expense, stated: int, claimed: set[int]):
     """Match a dismissed return the live guesser may skip after candidate=0."""
-    from app.refunds import (
-        TRANSFER_METHOD,
-        TRANSFER_SCORE_THRESHOLD,
-        merchants_close,
-        order_keys,
-        parse_time,
-        transfer_originals,
-        transfer_score,
-        WINDOW,
-        rejected_originals,
-    )
+    from app.refunds import TRANSFER_CLOCK_SKEW, WINDOW, parse_time
 
-    start = parse_time(expense["transacted_at"])
-    end = start + WINDOW
+    start = parse_time(expense["transacted_at"]) - TRANSFER_CLOCK_SKEW
+    end = parse_time(expense["transacted_at"]) + WINDOW
     hits = []
     for row in conn.execute(
         """
@@ -155,28 +170,41 @@ def _dismissed_return(conn, expense, stated: int, claimed: set[int]):
         if "退款" not in blob:
             continue
         hits.append(row)
-    if len(hits) != 1:
-        unique = []
-        for row in hits:
-            if order_keys(expense) & order_keys(row) or merchants_close(expense["merchant"], row["merchant"]):
-                unique.append(row)
-            elif transfer_score(expense, row) >= TRANSFER_SCORE_THRESHOLD:
-                rivals = transfer_originals(conn, row, rejected_originals(conn, int(row["id"])))
-                if len(rivals) == 1 and int(rivals[0]["id"]) == int(expense["id"]):
-                    unique.append(row)
-        hits = unique
-    if len(hits) != 1:
+    allowed = []
+    for row in hits:
+        method = allowed_repair_method(conn, expense, row)
+        if method:
+            allowed.append((row, method))
+    if len(allowed) != 1:
         return None, ""
-    refund = hits[0]
+    return allowed[0]
+
+
+def allowed_repair_method(conn, expense, refund) -> str:
+    """Bind only by shared order, close merchant, or transfer score."""
+    from app.refunds import (
+        TRANSFER_METHOD,
+        TRANSFER_SCORE_THRESHOLD,
+        merchants_close,
+        order_keys,
+        rejected_originals,
+        transfer_originals,
+        transfer_score,
+    )
+
     if order_keys(expense) & order_keys(refund):
-        method = "merchant_order" if (expense["merchant_order_id"] or "").strip() else "order_id"
-    elif merchants_close(expense["merchant"], refund["merchant"]):
-        method = "merchant_amount_window"
-    elif transfer_score(expense, refund) >= TRANSFER_SCORE_THRESHOLD:
-        method = TRANSFER_METHOD
-    else:
-        method = "merchant_amount_window"
-    return refund, method
+        return "merchant_order" if (expense["merchant_order_id"] or "").strip() else "order_id"
+    if merchants_close(expense["merchant"], refund["merchant"]):
+        return "merchant_amount_window"
+    if transfer_score(expense, refund) >= TRANSFER_SCORE_THRESHOLD:
+        others = [
+            row
+            for row in transfer_originals(conn, refund, rejected_originals(conn, int(refund["id"])))
+            if int(row["id"]) != int(expense["id"])
+        ]
+        if not others:
+            return TRANSFER_METHOD
+    return ""
 
 
 def apply_repair(conn: sqlite3.Connection, expense: sqlite3.Row, refund: sqlite3.Row, method: str, now: str) -> int:
@@ -255,6 +283,11 @@ def format_report(payload: dict) -> str:
         "features:",
         f"  confirmed_inline_unbound_return: {payload['features']['confirmed_inline_unbound_return']}",
         f"  confirmed_inline_then_dismissed_return: {payload['features']['confirmed_inline_then_dismissed_return']}",
+        "methods:",
+        f"  order_id: {payload['methods']['order_id']}",
+        f"  merchant_close: {payload['methods']['merchant_close']}",
+        f"  transfer_score: {payload['methods']['transfer_score']}",
+        f"  weak_rule: {payload['methods']['weak_rule']}",
         f"would_bind: {payload['would_bind']}",
         f"changed: {payload['changed']}",
         f"work_db: {payload['work_db']}",
@@ -263,13 +296,51 @@ def format_report(payload: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _resolved(path: Path) -> Path:
+    return path.expanduser().resolve()
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        _resolved(path).relative_to(_resolved(root))
+        return True
+    except ValueError:
+        return False
+
+
+def data_roots(source: Path) -> list[Path]:
+    return [
+        _resolved(source).parent,
+        _resolved(MAC_APP_DATA),
+        _resolved(ROOT / "data"),
+    ]
+
+
+def validate_repair_paths(source: Path, backup_dir: Path | None, backup_db: Path, work_db: Path) -> None:
+    source_r = _resolved(source)
+    repo_r = _resolved(ROOT)
+    checks = [("work-db", work_db), ("backup-db", backup_db)]
+    if backup_dir is not None:
+        checks.append(("backup-dir", backup_dir))
+    for label, path in checks:
+        resolved = _resolved(path)
+        if resolved == source_r:
+            raise SystemExit(f"{label} must not equal the source database path")
+        if resolved == repo_r or _is_within(resolved, repo_r):
+            raise SystemExit(f"{label} must not be inside the repository")
+        for root in data_roots(source):
+            if resolved == root or _is_within(resolved, root):
+                raise SystemExit(f"{label} must not be inside a data directory")
+
+
 def run(db_path: Path, *, apply: bool, backup_dir: Path | None, work_db: Path | None) -> dict:
     if not db_path.is_file():
         raise SystemExit("database path is missing")
     backup_root = backup_dir or Path(tempfile.mkdtemp(prefix="bill-refund-repair-"))
-    backup_root.mkdir(parents=True, exist_ok=True)
     backup_db = backup_root / "ledger-backup.sqlite"
     work = work_db or (backup_root / "ledger-work.sqlite")
+    validate_repair_paths(db_path, backup_dir if backup_dir is not None else backup_root, backup_db, work)
+    backup_root.mkdir(parents=True, exist_ok=True)
     source_counts = table_counts(db_path)
     copy_sqlite(db_path, backup_db)
     backup_counts = table_counts(backup_db)
@@ -301,6 +372,7 @@ def run(db_path: Path, *, apply: bool, backup_dir: Path | None, work_db: Path | 
             "counts_match_source": "yes" if work_counts == source_counts else "no",
             "counts": table_counts(work) if apply else work_counts,
             "features": features,
+            "methods": method_counts(repairs),
             "would_bind": len(repairs),
             "changed": changed if apply else 0,
             "work_db": str(work),

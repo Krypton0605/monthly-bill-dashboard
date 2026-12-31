@@ -14,7 +14,9 @@ WINDOW = timedelta(days=45)
 # WeChat reverse transfers land in the same minute; 15 minutes covers clock skew
 # and a short posting delay, and still excludes same-day AA receipts hours apart.
 TRANSFER_WINDOW = timedelta(minutes=15)
-TRANSFER_SCORE_THRESHOLD = 70
+# Return may precede the original by at most this clock skew.
+TRANSFER_CLOCK_SKEW = timedelta(minutes=2)
+TRANSFER_SCORE_THRESHOLD = 75
 TRANSFER_METHOD = "transfer_amount_time_remark"
 TRANSFER_WEIGHTS = {
     "same_minute": 40,
@@ -491,14 +493,13 @@ def unique_return_for_confirm(conn, original: sqlite3.Row, stated: int) -> tuple
     if merchants_close(original["merchant"], refund["merchant"]) and not rival_originals(conn, original, refund, stated):
         return refund, "merchant_amount_window"
     if transfer_score(original, refund) >= TRANSFER_SCORE_THRESHOLD:
-        rivals = transfer_originals(conn, refund, rejected_originals(conn, int(refund["id"])))
-        if len(rivals) == 1 and int(rivals[0]["id"]) == int(original["id"]):
+        others = [
+            row
+            for row in transfer_originals(conn, refund, rejected_originals(conn, int(refund["id"])))
+            if int(row["id"]) != int(original["id"])
+        ]
+        if not others:
             return refund, TRANSFER_METHOD
-    if (
-        not rival_originals(conn, original, refund, stated)
-        and len(Once(conn).window_returns(original, stated, unbound_only=True)) == 1
-    ):
-        return refund, "merchant_amount_window"
     return None, ""
 
 
@@ -888,9 +889,20 @@ def transfer_like(row: sqlite3.Row) -> bool:
     return "转账" in blob or not normalize_merchant(row["merchant"])
 
 
+def transfer_time_ok(original: sqlite3.Row, refund: sqlite3.Row) -> bool:
+    """Original should precede the return; allow at most 2 minutes of clock skew."""
+    original_at = parse_time(original["transacted_at"])
+    refund_at = parse_time(refund["transacted_at"])
+    if refund_at < original_at - TRANSFER_CLOCK_SKEW:
+        return False
+    return abs((original_at - refund_at).total_seconds()) <= TRANSFER_WINDOW.total_seconds()
+
+
 def transfer_score(original: sqlite3.Row, refund: sqlite3.Row) -> int:
     """Score a nameless/mismatched transfer pair. Amount must already be exact."""
     if int(original["amount_cents"]) != int(refund["amount_cents"]):
+        return 0
+    if not transfer_time_ok(original, refund):
         return 0
     delta = abs((parse_time(original["transacted_at"]) - parse_time(refund["transacted_at"])).total_seconds())
     if delta > TRANSFER_WINDOW.total_seconds():
