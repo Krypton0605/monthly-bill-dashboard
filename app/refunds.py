@@ -10,6 +10,21 @@ from app.categorize import is_failed_status, normalize_merchant
 from app.db import utc_now
 
 WINDOW = timedelta(days=45)
+# Transfer refunds are nameless or misnamed, so the merchant window is too wide.
+# WeChat reverse transfers land in the same minute; 15 minutes covers clock skew
+# and a short posting delay, and still excludes same-day AA receipts hours apart.
+TRANSFER_WINDOW = timedelta(minutes=15)
+TRANSFER_SCORE_THRESHOLD = 70
+TRANSFER_METHOD = "transfer_amount_time_remark"
+TRANSFER_WEIGHTS = {
+    "same_minute": 40,
+    "within_5_minutes": 30,
+    "within_15_minutes": 20,
+    "remark_equal": 40,
+    "remark_one_empty": 15,
+    "remark_both_empty": 10,
+    "transfer_type": 20,
+}
 STATED_REFUND_NOTE = "covers_stated_refund"
 ACTIVE = "('suspected', 'confirmed', 'partial')"
 METHOD_LABELS = {
@@ -19,6 +34,7 @@ METHOD_LABELS = {
     "merchant_amount_earlier": "45 天内没有对上，更早的同商户同金额付款，只是疑似",
     "inline_column": "账单里写了成功退款，确认后才从支出里扣",
     "status_refund": "账单状态写了退款，确认后才从支出里扣",
+    TRANSFER_METHOD: "金额、时间和备注接近，只是疑似转账退回",
 }
 
 
@@ -293,6 +309,7 @@ def confirm_inline(conn: sqlite3.Connection, tx_id: int) -> None:
     now = utc_now()
     set_expense_offset(conn, row, int(row["refund_offset_cents"] or 0) + offset, status, "inline_column", now)
     tie_order_return(conn, row, stated, status, offset, now)
+    tie_confirmed_return(conn, row, stated, status, offset, now)
 
 
 def dismiss_inline(conn: sqlite3.Connection, tx_id: int) -> None:
@@ -357,26 +374,29 @@ def suggest_original(conn, refund) -> tuple[sqlite3.Row, str] | None:
         if rows:
             return closest(rows, refund), "order_id"
     merchant = normalize_merchant(refund["merchant"])
-    if not merchant:
-        return None
-    when = parse_time(refund["transacted_at"])
-    low = (when - WINDOW).strftime("%Y-%m-%d %H:%M:%S")
-    high = (when + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    near = [
-        row
-        for row in outs(
-            conn,
-            refund,
-            rejected,
-            "amount_cents = ? AND transacted_at >= ? AND transacted_at <= ?",
-            (refund["amount_cents"], low, high),
-        )
-        if normalize_merchant(row["merchant"]) == merchant
-    ]
-    if near:
-        return closest(near, refund), "merchant_amount_window"
-    earlier = earlier_unique(conn, refund, merchant, low, rejected)
-    return (earlier[0], "merchant_amount_earlier") if len(earlier) == 1 else None
+    if merchant:
+        when = parse_time(refund["transacted_at"])
+        low = (when - WINDOW).strftime("%Y-%m-%d %H:%M:%S")
+        high = (when + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        near = [
+            row
+            for row in outs(
+                conn,
+                refund,
+                rejected,
+                "amount_cents = ? AND transacted_at >= ? AND transacted_at <= ?",
+                (refund["amount_cents"], low, high),
+            )
+            if normalize_merchant(row["merchant"]) == merchant
+        ]
+        if near:
+            return closest(near, refund), "merchant_amount_window"
+        earlier = earlier_unique(conn, refund, merchant, low, rejected)
+        if len(earlier) == 1:
+            return earlier[0], "merchant_amount_earlier"
+    # Empty or unmatched names: only a unique transfer-style candidate, never auto-confirm.
+    found = unique_transfer_original(conn, refund, rejected)
+    return (found, TRANSFER_METHOD) if found is not None else None
 
 
 def apply_return(conn, link, original, refund, offset_cents: int, status: str) -> None:
@@ -416,6 +436,70 @@ def tie_order_return(conn, original: sqlite3.Row, stated: int, status: str, dedu
         "UPDATE transactions SET refund_match_tx_id = ?, updated_at = ? WHERE id = ?",
         (int(refund["id"]), now, int(original["id"])),
     )
+
+
+def tie_confirmed_return(conn, original: sqlite3.Row, stated: int, status: str, deducted: int, now: str) -> None:
+    """After inline confirm: bind the unique already-imported return the card pointed at.
+
+    Shared-order binding stays in tie_order_return. Merchant-only guesses never share
+    an order number, so without this step the return reappears as unmatched.
+    Binding uses covers_stated_refund and does not deduct a second time.
+    """
+    original = tx(conn, int(original["id"]))
+    if original is None:
+        return
+    if original["refund_match_tx_id"]:
+        linked = tx(conn, int(original["refund_match_tx_id"]))
+        if linked is not None and has_active_link(conn, int(linked["id"])):
+            return
+    refund, method = unique_return_for_confirm(conn, original, stated)
+    if refund is None:
+        return
+    if conn.execute(
+        "SELECT id FROM refund_links WHERE original_tx_id = ? AND refund_tx_id = ?",
+        (int(original["id"]), int(refund["id"])),
+    ).fetchone():
+        return
+    conn.execute(
+        """
+        INSERT INTO refund_links (
+            original_tx_id, refund_tx_id, status, method, offset_cents, note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (int(original["id"]), int(refund["id"]), status, method, deducted, STATED_REFUND_NOTE, now, now),
+    )
+    set_return_side(conn, refund, original, status, method, now)
+    conn.execute(
+        "UPDATE transactions SET refund_match_tx_id = ?, refund_updated_at = ?, updated_at = ? WHERE id = ?",
+        (int(refund["id"]), now, now, int(original["id"])),
+    )
+
+
+def unique_return_for_confirm(conn, original: sqlite3.Row, stated: int) -> tuple[sqlite3.Row | None, str]:
+    """Pick one unbound return that uniquely belongs to this just-confirmed expense."""
+    guess = guess_returns(conn, original, stated)
+    rows = []
+    for brief_row in guess.get("refund_returns") or []:
+        row = tx(conn, int(brief_row["id"]))
+        if row is not None and not has_active_link(conn, int(row["id"])):
+            rows.append(row)
+    if len(rows) != 1:
+        return None, ""
+    refund = rows[0]
+    if order_keys(original) & order_keys(refund):
+        return refund, link_method(original, refund)
+    if merchants_close(original["merchant"], refund["merchant"]) and not rival_originals(conn, original, refund, stated):
+        return refund, "merchant_amount_window"
+    if transfer_score(original, refund) >= TRANSFER_SCORE_THRESHOLD:
+        rivals = transfer_originals(conn, refund, rejected_originals(conn, int(refund["id"])))
+        if len(rivals) == 1 and int(rivals[0]["id"]) == int(original["id"]):
+            return refund, TRANSFER_METHOD
+    if (
+        not rival_originals(conn, original, refund, stated)
+        and len(Once(conn).window_returns(original, stated, unbound_only=True)) == 1
+    ):
+        return refund, "merchant_amount_window"
+    return None, ""
 
 
 def inline_cases(conn, once: Once, start: str, end: str) -> list[dict]:
@@ -520,7 +604,22 @@ def guess_originals(conn, refund: sqlite3.Row) -> dict:
         "分不清是哪一笔原支出：45 天以前有多笔同商户、同金额的付款。",
         "original",
     )
-    return hit or note_originals([], "分不清原支出是哪一笔：没有找到能对上的付款。", True)
+    if hit:
+        return hit
+    transfers = transfer_originals(conn, refund, rejected)
+    if len(transfers) == 1:
+        return note_originals(
+            transfers,
+            "对方为空或名字对不上。金额、时间和备注接近，只是疑似转账退回，确认前不会抵消。",
+            False,
+        )
+    if len(transfers) > 1:
+        return note_originals(
+            transfers,
+            "分不清是哪一笔原支出：有多笔金额、时间和备注都接近的转账，没有预选。",
+            True,
+        )
+    return note_originals([], "分不清原支出是哪一笔：没有找到能对上的付款。", True)
 
 
 def pick(rows, one: str, many: str, kind: str) -> dict | None:
@@ -777,3 +876,93 @@ def ids_on_cards(cases: list[dict]) -> set[int]:
 
 def parse_time(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+
+
+def blank_remark(value: str | None) -> bool:
+    text = (value or "").strip()
+    return text in {"", "/", "-", "无", "无备注"}
+
+
+def transfer_like(row: sqlite3.Row) -> bool:
+    blob = " ".join(str(row[k] or "") for k in ("tx_type", "description", "merchant", "status"))
+    return "转账" in blob or not normalize_merchant(row["merchant"])
+
+
+def transfer_score(original: sqlite3.Row, refund: sqlite3.Row) -> int:
+    """Score a nameless/mismatched transfer pair. Amount must already be exact."""
+    if int(original["amount_cents"]) != int(refund["amount_cents"]):
+        return 0
+    delta = abs((parse_time(original["transacted_at"]) - parse_time(refund["transacted_at"])).total_seconds())
+    if delta > TRANSFER_WINDOW.total_seconds():
+        return 0
+    left, right = original["remark"], refund["remark"]
+    if not blank_remark(left) and not blank_remark(right) and left.strip() != right.strip():
+        return 0
+    if delta == 0 or (
+        original["transacted_at"][:16] == refund["transacted_at"][:16]
+    ):
+        score = TRANSFER_WEIGHTS["same_minute"]
+    elif delta <= 5 * 60:
+        score = TRANSFER_WEIGHTS["within_5_minutes"]
+    else:
+        score = TRANSFER_WEIGHTS["within_15_minutes"]
+    if not blank_remark(left) and not blank_remark(right):
+        score += TRANSFER_WEIGHTS["remark_equal"]
+    elif blank_remark(left) and blank_remark(right):
+        score += TRANSFER_WEIGHTS["remark_both_empty"]
+    else:
+        score += TRANSFER_WEIGHTS["remark_one_empty"]
+    if transfer_like(original) or transfer_like(refund):
+        score += TRANSFER_WEIGHTS["transfer_type"]
+    return score
+
+
+def original_blocked_for_transfer(conn, original: sqlite3.Row) -> bool:
+    if original["refund_match_status"] in {"confirmed", "partial"}:
+        return True
+    if int(original["refund_offset_cents"] or 0) > 0:
+        return True
+    active = conn.execute(
+        f"""
+        SELECT id FROM refund_links
+        WHERE original_tx_id = ? AND status IN {ACTIVE}
+        """,
+        (int(original["id"]),),
+    ).fetchone()
+    return active is not None
+
+
+def transfer_originals(conn, refund, rejected: set[int]) -> list[sqlite3.Row]:
+    """Exact-amount originals inside the tight transfer window that clear the score threshold."""
+    if has_active_link(conn, int(refund["id"])):
+        return []
+    when = parse_time(refund["transacted_at"])
+    low = (when - TRANSFER_WINDOW).strftime("%Y-%m-%d %H:%M:%S")
+    high = (when + TRANSFER_WINDOW).strftime("%Y-%m-%d %H:%M:%S")
+    rows = conn.execute(
+        """
+        SELECT * FROM transactions
+        WHERE deleted = 0 AND direction = 'out' AND platform = ?
+          AND amount_cents = ? AND transacted_at >= ? AND transacted_at <= ?
+          AND id != ?
+        """,
+        (refund["platform"], int(refund["amount_cents"]), low, high, int(refund["id"])),
+    ).fetchall()
+    scored = []
+    for row in keep_originals(rows, rejected):
+        if original_blocked_for_transfer(conn, row):
+            continue
+        if remaining(row) != int(refund["amount_cents"]):
+            continue
+        if merchants_close(row["merchant"], refund["merchant"]):
+            continue
+        score = transfer_score(row, refund)
+        if score >= TRANSFER_SCORE_THRESHOLD:
+            scored.append(row)
+    scored.sort(key=lambda row: (row["transacted_at"], int(row["id"])))
+    return scored
+
+
+def unique_transfer_original(conn, refund, rejected: set[int]) -> sqlite3.Row | None:
+    rows = transfer_originals(conn, refund, rejected)
+    return rows[0] if len(rows) == 1 else None

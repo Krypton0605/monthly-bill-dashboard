@@ -777,6 +777,8 @@ function renderTxDetailBody(tx, options) {
   const detailOpts = {
     inDetailDialog: true,
     inDayDialog: Boolean(options && options.inDayDialog),
+    inOrders: Boolean(options && options.inOrders) || location.pathname === "/orders",
+    orderNet: Boolean(options && options.orderNet),
   };
 
   // 1. Header summary card
@@ -788,14 +790,25 @@ function renderTxDetailBody(tx, options) {
   const amt = document.createElement("div");
   amt.className = `detail-amount ${tx.direction === "in" ? "in" : "out"}`;
   const sign = tx.direction === "in" ? "+" : tx.direction === "out" ? "-" : "";
-  amt.textContent = `${sign}¥${yuan(tx.amount_cents, true)}`;
-  hero.append(merchant, amt);
-  if (tx.direction === "out" && tx.refund_offset_cents > 0) {
+  const orderNet = Boolean(options && options.orderNet);
+  if (orderNet && tx.direction === "out" && tx.refund_offset_cents > 0) {
     const net = Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)));
-    const sub = document.createElement("p");
-    sub.className = "meta detail-refund-sub";
-    sub.textContent = `已确认退款抵消 ¥${yuan(tx.refund_offset_cents, true)}，净支出 ¥${yuan(net, true)}`;
-    hero.append(sub);
+    amt.textContent = `¥${yuan(net, true)}`;
+    const original = document.createElement("span");
+    original.className = "money-original";
+    original.textContent = `¥${yuan(tx.amount_cents, true)}`;
+    amt.append(original);
+    hero.append(merchant, amt);
+  } else {
+    amt.textContent = `${sign}¥${yuan(tx.amount_cents, true)}`;
+    hero.append(merchant, amt);
+    if (tx.direction === "out" && tx.refund_offset_cents > 0) {
+      const net = Math.max(0, Number(tx.net_cents ?? (tx.amount_cents - tx.refund_offset_cents)));
+      const sub = document.createElement("p");
+      sub.className = "meta detail-refund-sub";
+      sub.textContent = `已确认退款抵消 ¥${yuan(tx.refund_offset_cents, true)}，净支出 ¥${yuan(net, true)}`;
+      hero.append(sub);
+    }
   }
   body.append(hero);
 
@@ -977,7 +990,9 @@ function wireTxDetailDialog() {
     if (prevState) {
       let target = prevState.returnFocus;
       if ((!target || !target.isConnected) && prevState.tx && prevState.tx.id != null) {
-        const scope = (dayDlg && dayDlg.open) ? dayDlg : $("filter-list");
+        const scope = (dayDlg && dayDlg.open)
+          ? dayDlg
+          : (location.pathname === "/orders" ? $("orders-list") : $("filter-list"));
         if (scope) target = scope.querySelector(`[data-tx-id="${prevState.tx.id}"]`);
       }
       if (target && target.isConnected) {
@@ -1140,6 +1155,7 @@ async function loadLedgerSubcategories() {
 async function saveRowCategory(url, payload, actions, options) {
   const inDayDialog = Boolean(options && options.inDayDialog);
   const inDetailDialog = Boolean(options && options.inDetailDialog);
+  const inOrders = Boolean(options && options.inOrders) || location.pathname === "/orders";
   const controls = [...actions.querySelectorAll("button, select, input")];
   controls.forEach((node) => { node.disabled = true; });
   const notice = $("filter-notice");
@@ -1215,6 +1231,8 @@ async function saveRowCategory(url, payload, actions, options) {
     if (inDayDialog && dayDialogDate) {
       dayDialogDirty = true;
       await loadDayDialog(dayDialogDate);
+    } else if (inOrders) {
+      await loadOrders();
     } else {
       await loadFilteredTransactions();
     }
@@ -1230,6 +1248,10 @@ async function saveRowCategory(url, payload, actions, options) {
       dialogNotice.className = "banner ok";
       dialogNotice.textContent = feedback;
     }
+    return;
+  }
+  if (inOrders) {
+    await loadOrders();
     return;
   }
   await loadFilteredTransactions();
@@ -1289,6 +1311,7 @@ function rowNoteEditor(tx, options) {
 async function saveRowNote(txId, userNote, actions, options) {
   const inDayDialog = Boolean(options && options.inDayDialog);
   const inDetailDialog = Boolean(options && options.inDetailDialog);
+  const inOrders = Boolean(options && options.inOrders) || location.pathname === "/orders";
   const controls = [...actions.querySelectorAll("button, input")];
   controls.forEach((node) => { node.disabled = true; });
   const notice = $("filter-notice");
@@ -1335,6 +1358,8 @@ async function saveRowNote(txId, userNote, actions, options) {
     if (inDayDialog && dayDialogDate) {
       dayDialogDirty = true;
       await loadDayDialog(dayDialogDate);
+    } else if (inOrders) {
+      await loadOrders();
     } else {
       await loadFilteredTransactions();
     }
@@ -2676,6 +2701,7 @@ async function loadOrders() {
     return;
   }
   title.textContent = `${category} / ${subcategory}`;
+  await loadLedgerSubcategories();
   const query = new URLSearchParams({
     month: state.month,
     category,
@@ -2695,7 +2721,12 @@ async function loadOrders() {
     host.innerHTML = `<p class="empty">没有订单。</p>`;
     return;
   }
-  host.replaceChildren(transactionList(data.transactions, { showDate: true, orderNet: true }));
+  host.replaceChildren(transactionList(data.transactions, {
+    showDate: true,
+    orderNet: true,
+    detailModal: true,
+    inOrders: true,
+  }));
 }
 
 

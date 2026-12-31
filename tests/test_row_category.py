@@ -37,7 +37,7 @@ def _row(body, tx_id):
 
 def test_page_ships_row_category_editors(client):
     html = client.get("/").text
-    assert "app.js?v=43" in html
+    assert "app.js?v=44" in html
     assert 'id="tx-detail-dialog"' in html
     js = client.get("/static/app.js").text
     assert "detailModal: true" in js

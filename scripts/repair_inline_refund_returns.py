@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Repair returns left unbound after an inline/status refund confirm.
+
+Default is dry-run. The source database is never written: the script copies it
+to a work file, checks the copy opens, then inspects or repairs the copy.
+
+Output contains counts and feature counts only. It does not print merchants,
+amounts, dates, names, or order numbers.
+
+Feature A — confirmed_inline_unbound_return
+  Inline confirm already deducted the expense, but the matching return is still
+  an unmatched refund candidate. Restore by binding the return with
+  covers_stated_refund, marking the return confirmed/partial like the expense,
+  and bumping refund_updated_at. Do not deduct again.
+
+Feature B — confirmed_inline_then_dismissed_return
+  After A, the unmatched card was dismissed into income review. The return is
+  rejected and counted as income even though the expense was already reduced.
+  Restore the same way as A, and take the return back out of income.
+
+Rollback: replace the work database with the untouched backup copy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.db import utc_now  # noqa: E402
+from app.refunds import (  # noqa: E402
+    STATED_REFUND_NOTE,
+    stated_cents,
+    unique_return_for_confirm,
+)
+
+
+def copy_sqlite(source: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()
+    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    dst = sqlite3.connect(dest)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+def table_counts(path: Path) -> dict[str, int]:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("SELECT 1 FROM transactions LIMIT 1")
+        return {
+            "transactions": int(conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]),
+            "refund_links": int(conn.execute("SELECT COUNT(*) FROM refund_links").fetchone()[0]),
+            "alive_transactions": int(
+                conn.execute("SELECT COUNT(*) FROM transactions WHERE deleted = 0").fetchone()[0]
+            ),
+        }
+    finally:
+        conn.close()
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def find_repairs(conn: sqlite3.Connection) -> list[tuple[str, sqlite3.Row, sqlite3.Row, str]]:
+    repairs = []
+    expenses = conn.execute(
+        """
+        SELECT * FROM transactions
+        WHERE deleted = 0 AND direction = 'out'
+          AND refund_match_method = 'inline_column'
+          AND refund_match_status IN ('confirmed', 'partial')
+          AND ifnull(refund_offset_cents, 0) > 0
+        ORDER BY id
+        """
+    ).fetchall()
+    claimed: set[int] = set()
+    for expense in expenses:
+        linked = conn.execute(
+            """
+            SELECT refund_tx_id FROM refund_links
+            WHERE original_tx_id = ? AND status IN ('confirmed', 'partial')
+            """,
+            (int(expense["id"]),),
+        ).fetchone()
+        if linked is not None:
+            continue
+        stated = stated_cents(expense) or int(expense["refund_offset_cents"] or 0)
+        refund, method = unique_return_for_confirm(conn, expense, stated)
+        if refund is None or int(refund["id"]) in claimed:
+            refund, method = _dismissed_return(conn, expense, stated, claimed)
+        if refund is None:
+            continue
+        feature = (
+            "confirmed_inline_then_dismissed_return"
+            if refund["refund_match_status"] == "rejected" or not refund["refund_candidate"]
+            else "confirmed_inline_unbound_return"
+        )
+        if feature == "confirmed_inline_unbound_return" and refund["refund_match_status"] in {
+            "confirmed",
+            "partial",
+        }:
+            continue
+        claimed.add(int(refund["id"]))
+        repairs.append((feature, expense, refund, method or "merchant_amount_window"))
+    return repairs
+
+
+def _dismissed_return(conn, expense, stated: int, claimed: set[int]):
+    """Match a dismissed return the live guesser may skip after candidate=0."""
+    from app.refunds import (
+        TRANSFER_METHOD,
+        TRANSFER_SCORE_THRESHOLD,
+        merchants_close,
+        order_keys,
+        parse_time,
+        transfer_originals,
+        transfer_score,
+        WINDOW,
+        rejected_originals,
+    )
+
+    start = parse_time(expense["transacted_at"])
+    end = start + WINDOW
+    hits = []
+    for row in conn.execute(
+        """
+        SELECT * FROM transactions
+        WHERE deleted = 0 AND direction = 'in' AND platform = ?
+          AND amount_cents = ?
+          AND (refund_match_status = 'rejected' OR refund_candidate = 0)
+        """,
+        (expense["platform"], stated),
+    ):
+        if int(row["id"]) in claimed:
+            continue
+        when = parse_time(row["transacted_at"])
+        if when < start or when > end:
+            continue
+        blob = " ".join(str(row[k] or "") for k in ("status", "tx_type", "description", "merchant"))
+        if "退款" not in blob:
+            continue
+        hits.append(row)
+    if len(hits) != 1:
+        unique = []
+        for row in hits:
+            if order_keys(expense) & order_keys(row) or merchants_close(expense["merchant"], row["merchant"]):
+                unique.append(row)
+            elif transfer_score(expense, row) >= TRANSFER_SCORE_THRESHOLD:
+                rivals = transfer_originals(conn, row, rejected_originals(conn, int(row["id"])))
+                if len(rivals) == 1 and int(rivals[0]["id"]) == int(expense["id"]):
+                    unique.append(row)
+        hits = unique
+    if len(hits) != 1:
+        return None, ""
+    refund = hits[0]
+    if order_keys(expense) & order_keys(refund):
+        method = "merchant_order" if (expense["merchant_order_id"] or "").strip() else "order_id"
+    elif merchants_close(expense["merchant"], refund["merchant"]):
+        method = "merchant_amount_window"
+    elif transfer_score(expense, refund) >= TRANSFER_SCORE_THRESHOLD:
+        method = TRANSFER_METHOD
+    else:
+        method = "merchant_amount_window"
+    return refund, method
+
+
+def apply_repair(conn: sqlite3.Connection, expense: sqlite3.Row, refund: sqlite3.Row, method: str, now: str) -> int:
+    status = expense["refund_match_status"]
+    offset = int(expense["refund_offset_cents"] or 0)
+    existing = conn.execute(
+        "SELECT id, status FROM refund_links WHERE original_tx_id = ? AND refund_tx_id = ?",
+        (int(expense["id"]), int(refund["id"])),
+    ).fetchone()
+    changed = 0
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO refund_links (
+                original_tx_id, refund_tx_id, status, method, offset_cents, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (int(expense["id"]), int(refund["id"]), status, method, offset, STATED_REFUND_NOTE, now, now),
+        )
+        changed += 1
+    elif existing["status"] not in {"confirmed", "partial"}:
+        conn.execute(
+            """
+            UPDATE refund_links
+            SET status = ?, method = ?, offset_cents = ?, note = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (status, method, offset, STATED_REFUND_NOTE, now, int(existing["id"])),
+        )
+        changed += 1
+    before = (
+        refund["refund_match_status"],
+        int(refund["refund_candidate"] or 0),
+        refund["refund_match_tx_id"],
+        refund["refund_updated_at"],
+    )
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_match_status = ?, refund_match_tx_id = ?, refund_candidate = 1,
+            refund_match_method = ?, refund_updated_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (status, int(expense["id"]), method, now, now, int(refund["id"])),
+    )
+    conn.execute(
+        """
+        UPDATE transactions
+        SET refund_match_tx_id = ?, refund_updated_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (int(refund["id"]), now, now, int(expense["id"])),
+    )
+    after_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (int(refund["id"]),)).fetchone()
+    after = (
+        after_row["refund_match_status"],
+        int(after_row["refund_candidate"] or 0),
+        after_row["refund_match_tx_id"],
+        after_row["refund_updated_at"],
+    )
+    if before != after:
+        changed += 1
+    return 1 if changed else 0
+
+
+def format_report(payload: dict) -> str:
+    lines = [
+        f"mode: {payload['mode']}",
+        f"source_copied: {payload['source_copied']}",
+        f"backup_open_ok: {payload['backup_open_ok']}",
+        f"counts_match_source: {payload['counts_match_source']}",
+        "counts:",
+        f"  transactions: {payload['counts']['transactions']}",
+        f"  alive_transactions: {payload['counts']['alive_transactions']}",
+        f"  refund_links: {payload['counts']['refund_links']}",
+        "features:",
+        f"  confirmed_inline_unbound_return: {payload['features']['confirmed_inline_unbound_return']}",
+        f"  confirmed_inline_then_dismissed_return: {payload['features']['confirmed_inline_then_dismissed_return']}",
+        f"would_bind: {payload['would_bind']}",
+        f"changed: {payload['changed']}",
+        f"work_db: {payload['work_db']}",
+        f"backup_db: {payload['backup_db']}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def run(db_path: Path, *, apply: bool, backup_dir: Path | None, work_db: Path | None) -> dict:
+    if not db_path.is_file():
+        raise SystemExit("database path is missing")
+    backup_root = backup_dir or Path(tempfile.mkdtemp(prefix="bill-refund-repair-"))
+    backup_root.mkdir(parents=True, exist_ok=True)
+    backup_db = backup_root / "ledger-backup.sqlite"
+    work = work_db or (backup_root / "ledger-work.sqlite")
+    source_counts = table_counts(db_path)
+    copy_sqlite(db_path, backup_db)
+    backup_counts = table_counts(backup_db)
+    copy_sqlite(backup_db, work)
+    work_counts = table_counts(work)
+    repairs_conn = _connect(work)
+    try:
+        repairs = find_repairs(repairs_conn)
+        features = {
+            "confirmed_inline_unbound_return": sum(1 for item in repairs if item[0] == "confirmed_inline_unbound_return"),
+            "confirmed_inline_then_dismissed_return": sum(
+                1 for item in repairs if item[0] == "confirmed_inline_then_dismissed_return"
+            ),
+        }
+        changed = 0
+        if apply:
+            now = utc_now()
+            for _feature, expense, refund, method in repairs:
+                changed += apply_repair(repairs_conn, expense, refund, method, now)
+            repairs_conn.commit()
+            if apply:
+                leftover = find_repairs(repairs_conn)
+                if leftover:
+                    raise SystemExit("repair did not settle every identified row")
+        payload = {
+            "mode": "apply" if apply else "dry-run",
+            "source_copied": "yes",
+            "backup_open_ok": "yes" if backup_counts == source_counts else "no",
+            "counts_match_source": "yes" if work_counts == source_counts else "no",
+            "counts": table_counts(work) if apply else work_counts,
+            "features": features,
+            "would_bind": len(repairs),
+            "changed": changed if apply else 0,
+            "work_db": str(work),
+            "backup_db": str(backup_db),
+        }
+    finally:
+        repairs_conn.close()
+    # Source must stay untouched.
+    if table_counts(db_path) != source_counts:
+        raise SystemExit("source database changed; aborting")
+    return payload
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Dry-run repair of unbound inline refund returns.")
+    parser.add_argument("--db", required=True, help="Source SQLite path. Never written.")
+    parser.add_argument("--apply", action="store_true", help="Write repairs to the work copy only.")
+    parser.add_argument("--backup-dir", help="Directory outside the repo for backup and work copies.")
+    parser.add_argument("--work-db", help="Optional work-copy path. Defaults under the backup directory.")
+    args = parser.parse_args(argv)
+    payload = run(
+        Path(args.db).expanduser(),
+        apply=args.apply,
+        backup_dir=Path(args.backup_dir).expanduser() if args.backup_dir else None,
+        work_db=Path(args.work_db).expanduser() if args.work_db else None,
+    )
+    sys.stdout.write(format_report(payload))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

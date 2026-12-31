@@ -1051,7 +1051,8 @@ h2 {
   overflow-wrap: break-word;
   text-align: right;
 }
-#orders-list .tx .money-original {
+#orders-list .tx .money-original,
+.detail-amount .money-original {
   display: block;
   margin-top: 2px;
   color: var(--muted);

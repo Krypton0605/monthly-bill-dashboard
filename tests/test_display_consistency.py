@@ -151,6 +151,11 @@ def test_category_orders_annotate_refund_against_net_header(tmp_path):
     load_orders = js.split("async function loadOrders()", 1)[1].split("function shiftMonth", 1)[0]
     item_fn = js.split("function transactionItem(", 1)[1].split("let ledgerSubcategories", 1)[0]
     assert "orderNet: true" in load_orders
+    assert "detailModal: true" in load_orders
+    assert "inOrders: true" in load_orders
+    detail_fn = js.split("function renderTxDetailBody(", 1)[1].split("async function openTxDetailDialog(", 1)[0]
+    assert "options.orderNet" in detail_fn
+    assert "money-original" in detail_fn
     assert "money.textContent = yuan(net);" in item_fn
     assert 'original.className = "money-original";' in item_fn
     assert "original.textContent = yuan(tx.amount_cents);" in item_fn
@@ -165,7 +170,9 @@ def test_category_orders_annotate_refund_against_net_header(tmp_path):
     assert ".tx.tx-dated { grid-template-columns: 92px minmax(0, 1fr) 112px; }" in css
     assert ".tx .money .money-refund {" in css
     assert "display: block;" in css.split(".tx .money .money-refund {", 1)[1].split("}", 1)[0]
-    assert "#orders-list .tx .money-original {" in css
+    assert "#orders-list .tx .money-original" in css
+    assert ".detail-amount .money-original" in css
     assert "text-decoration: line-through;" in css
-    assert "white-space: nowrap;" in css.split("#orders-list .tx .money-original {", 1)[1].split("}", 1)[0]
+    original_css = css.split("#orders-list .tx .money-original", 1)[1].split("}", 1)[0]
+    assert "white-space: nowrap;" in original_css
     assert "#orders-list .tx .money { white-space: normal; }" not in css
