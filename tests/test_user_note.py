@@ -135,8 +135,8 @@ def test_user_note_validation_and_ui_hooks(tmp_path):
 
     html = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
     js = (ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
-    assert "styles.css?v=40" in html
-    assert "app.js?v=43" in html
+    assert "styles.css?v=41" in html
+    assert "app.js?v=44" in html
     assert "function rowNoteEditor(" in js
     assert "function saveRowNote(" in js
     assert "/api/transactions/note" in js

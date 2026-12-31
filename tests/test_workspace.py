@@ -748,8 +748,8 @@ def test_desktop_app_bundle_and_quit_button_removed():
     assert ".chip-quit" not in css
     assert "quitWorkbench" not in js
     assert "showClosedState" not in js
-    assert "styles.css?v=40" in html
-    assert "app.js?v=43" in html
+    assert "styles.css?v=41" in html
+    assert "app.js?v=44" in html
 
     conf_path = ROOT / "src-tauri" / "tauri.conf.json"
     conf = json.loads(conf_path.read_text(encoding="utf-8"))
