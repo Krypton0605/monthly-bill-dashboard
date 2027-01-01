@@ -8,7 +8,6 @@ struct OverviewView: View {
     @Binding var showDataSourceSheet: Bool
 
     @State private var selectedCategory: CategoryTotal?
-    @State private var selectedTx: BillTransaction?
 
     private var summary: MonthSummary {
         store.monthSummary(for: store.selectedMonth)
@@ -46,20 +45,10 @@ struct OverviewView: View {
         .sheet(item: $selectedCategory) { category in
             CategoryDrilldownSheet(
                 month: store.selectedMonth,
-                category: category,
-                orders: store.orders(month: store.selectedMonth, category: category.name),
-                onSelectTx: { tx in
-                    selectedCategory = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        selectedTx = tx
-                    }
-                }
+                categoryName: category.name,
+                store: store
             )
             .presentationDetents([.medium, .large])
-        }
-        .sheet(item: $selectedTx) { tx in
-            TransactionDetailSheet(txId: tx.id, store: store)
-                .presentationDetents([.medium, .large])
         }
     }
 
@@ -273,13 +262,24 @@ struct OverviewView: View {
 }
 
 /// Sheet showing subcategories and orders for a tapped major category.
+/// Orders and subcategory totals are read live from `store` so edits in the
+/// detail sheet (category, note, delete) refresh this list on return.
 private struct CategoryDrilldownSheet: View {
     let month: String
-    let category: CategoryTotal
-    let orders: [BillTransaction]
-    let onSelectTx: (BillTransaction) -> Void
+    let categoryName: String
+    @ObservedObject var store: LedgerStore
     @Environment(\.dismiss) private var dismiss
     @State private var selectedSub: String? = nil
+    @State private var selectedTx: BillTransaction? = nil
+
+    private var category: CategoryTotal {
+        store.monthSummary(for: month).categories.first { $0.name == categoryName }
+            ?? CategoryTotal(name: categoryName, cents: 0, count: 0, ratio: 0, subcategories: [])
+    }
+
+    private var orders: [BillTransaction] {
+        store.orders(month: month, category: categoryName)
+    }
 
     private var visibleOrders: [BillTransaction] {
         guard let sub = selectedSub else { return orders }
@@ -312,21 +312,30 @@ private struct CategoryDrilldownSheet: View {
                     }
 
                     // Orders list
-                    VStack(spacing: 0) {
-                        ForEach(Array(visibleOrders.enumerated()), id: \.element.id) { idx, tx in
-                            Button {
-                                onSelectTx(tx)
-                            } label: {
-                                TransactionRowView(tx: tx, showDate: true)
-                            }
-                            .buttonStyle(.plain)
+                    if visibleOrders.isEmpty {
+                        Text("这个分类下没有账单")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(LedgerTheme.muted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
+                            .ledgerCard(padding: 14)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(visibleOrders.enumerated()), id: \.element.id) { idx, tx in
+                                Button {
+                                    selectedTx = tx
+                                } label: {
+                                    TransactionRowView(tx: tx, showDate: true)
+                                }
+                                .buttonStyle(.plain)
 
-                            if idx < visibleOrders.count - 1 {
-                                Divider().overlay(LedgerTheme.divider)
+                                if idx < visibleOrders.count - 1 {
+                                    Divider().overlay(LedgerTheme.divider)
+                                }
                             }
                         }
+                        .ledgerCard(padding: 14)
                     }
-                    .ledgerCard(padding: 14)
                 }
                 .padding(16)
             }
@@ -339,6 +348,15 @@ private struct CategoryDrilldownSheet: View {
                         .foregroundStyle(LedgerTheme.seal)
                 }
             }
+            .onChange(of: category.subcategories.map(\.name)) { _, names in
+                if let sub = selectedSub, !names.contains(sub) {
+                    selectedSub = nil
+                }
+            }
+        }
+        .sheet(item: $selectedTx) { tx in
+            TransactionDetailSheet(txId: tx.id, store: store)
+                .presentationDetents([.medium, .large])
         }
     }
 
