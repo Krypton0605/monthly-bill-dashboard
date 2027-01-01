@@ -110,11 +110,14 @@ final class LedgerStoreTests: XCTestCase {
 
         // Local edits A newer; Remote edits B newer; both edit A with local winning
         local.transactions[idxA].userNote = "手机更新"
+        local.transactions[idxA].noteUpdatedAt = "2099-05-01T12:00:00Z"
         local.transactions[idxA].updatedAt = "2099-05-01T12:00:00Z"
         remote.transactions[idxA].userNote = "Mac旧版"
+        remote.transactions[idxA].noteUpdatedAt = "2099-05-01T11:00:00Z"
         remote.transactions[idxA].updatedAt = "2099-05-01T11:00:00Z"
 
         remote.transactions[idxB].userNote = "Mac更新"
+        remote.transactions[idxB].noteUpdatedAt = "2099-05-01T13:00:00Z"
         remote.transactions[idxB].updatedAt = "2099-05-01T13:00:00Z"
 
         let merged = LedgerStore.mergeSnapshots(local: local, remote: remote)
